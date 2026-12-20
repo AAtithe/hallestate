@@ -93,6 +93,10 @@
   UI.detail.repairs = function (rec, related, reload) {
     related = related || {};
     return h("div", null,
+      // The conversation with the tenant lives on the case (estate-cases.js).
+      rec.case ? h("section", { class: "panel" }, h("h3", { text: "Tenant case" }),
+        h("p", null, h("a", { href: "#/reg/cases/" + encodeURIComponent(rec.case), text: rec._case || rec.case }),
+          h("span", { class: "small muted", text: "  Every contact with the tenant about this repair is logged there." }))) : null,
       h("section", { class: "panel" }, h("h3", { text: "Steps" }),
         rec.hazard || rec.category === "damp-mould" ? h("p", { class: "small", text: "Treated as a hazard to health: Awaab's Law timings apply." }) : null,
         stepTimeline(rec, reload),

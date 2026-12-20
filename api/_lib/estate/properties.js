@@ -471,6 +471,12 @@ const tenancies = {
     { key: "source", label: "Source", type: "text", group: "Records", placeholder: "Lease, email, rent roll" },
     { key: "leaseUrl", label: "Lease document", type: "url", group: "Records", help: "Link to the signed lease or tenancy agreement." },
     { key: "disputeNote", label: "Dispute", type: "textarea", group: "Records" },
+    // How to reach the tenant. Cases (cases.js) send email to tenantEmail and
+    // warn when the tenant has said they would rather be phoned or written to.
+    { key: "tenantEmail", label: "Tenant email", type: "email", group: "Contact" },
+    { key: "tenantPhone", label: "Tenant phone", type: "text", max: 40, group: "Contact" },
+    { key: "preferredContact", label: "Prefers contact by", type: "select", options: [["email", "Email"], ["phone", "Phone"], ["text", "Text message"], ["letter", "Letter"]], group: "Contact" },
+    { key: "contactNotes", label: "Contact notes", type: "textarea", group: "Contact", help: "Best times to call, access arrangements, anyone else to copy in, any support needs." },
     { key: "arrears", label: "Arrears", type: "money", computed: true },
     { key: "nextRentDue", label: "Next rent due", type: "date", computed: true },
   ],

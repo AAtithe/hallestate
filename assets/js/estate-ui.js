@@ -184,19 +184,20 @@
   // module page's key; anything a later module adds lands under "More".
   var TAB_GROUPS = [
     ["Overview", ["overview", "calendar", "map", "boardpack"]],
-    ["Property", ["properties", "tenancies", "rentroll", "rentreview", "leases", "repairs", "repairsboard", "inspections"]],
+    ["Tenants and maintenance", ["casesboard", "cases", "comms", "repairsboard", "repairs", "maintenance", "inspections"]],
+    ["Property", ["properties", "tenancies", "rentroll", "rentreview", "leases"]],
     ["Land", ["land", "parcels"]],
     ["Compliance", ["gaps", "certificates", "obligations", "insurance"]],
     ["Grants", ["grants", "grantincome", "evidence"]],
     ["Governance", ["risks", "decisions"]],
     ["Data", ["library", "documents", "import", "xero"]],
   ];
-  var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks" };
+  var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks", casesboard: "Case board", cases: "All cases", comms: "Communications", maintenance: "Planned maintenance" };
 
   // Register tab labels for before /api/estate meta has loaded; meta wins
   // once it arrives.
   var STATIC_REGS = {
-    properties: "Properties", tenancies: "Tenancies", repairs: "Repairs", inspections: "Inspections",
+    properties: "Properties", tenancies: "Tenancies", repairs: "Repairs", inspections: "Inspections", cases: "Cases",
     parcels: "Land parcels", certificates: "Certificates", obligations: "Obligations",
     grants: "Grants", risks: "Risks", decisions: "Decisions",
   };

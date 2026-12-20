@@ -227,6 +227,16 @@ Rules that matter:
 
 SharePoint for documents: register an app in Entra (App registrations, New), give it the Microsoft Graph application permission `Sites.Selected` and grant admin consent, then grant that app write access to the estate site only (Graph: `POST /sites/{site-id}/permissions`). Find the document library's drive id with `GET /sites/{site-id}/drives`. Set `SHAREPOINT_TENANT_ID`, `SHAREPOINT_CLIENT_ID`, `SHAREPOINT_CLIENT_SECRET`, `SHAREPOINT_DRIVE_ID` and optionally `SHAREPOINT_FOLDER` in Vercel. Using `Sites.Selected` keeps the backend out of every other SharePoint site, including client files. Without SharePoint, set `BLOB_READ_WRITE_TOKEN` and `DOCS_KEY` (kept in a password manager: documents cannot be opened without it).
 
+### Tenant cases, communications and planned maintenance
+
+| Area | What it does |
+|---|---|
+| Cases | Anything a tenant raises or the estate handles with a tenant: repairs, damp and mould, complaints, neighbour disputes, noise, rent and deposit queries, alterations and pets requests, access, safety, end of tenancy. Response targets in working days (acknowledge within 2, emergencies the same day; update every 10; complaints answered in writing within 20). A repair or damp case creates and links its entry in the repairs log, so the Awaab's Law deadlines run alongside the conversation. Case board, and a printable case history for solicitors or a tribunal. |
+| Communications | Every call, email, letter, text, visit and note, in or out, dated and timed, with any promise made and when it is due. Entries cannot be changed after 24 hours; corrections are logged as new entries. Emails to the tenant go from templates (received, appointment, update, investigation summary, completed, closing) and are logged word for word with Resend's message id. Each tenancy and property shows its full contact history. Tenancies hold the tenant's email, phone and preferred contact. |
+| Planned maintenance | Recurring jobs per property (boiler and oil services, chimney sweep, gutters, septic tank, legionella, fire alarm, tree safety survey, decoration and more) with cycle, preferred season, contractor and budget. Jobs required by law are flagged first. Due jobs are raised as work orders; marking one done rolls the plan forward and prompts for the certificate or a follow-up repair. Budget against actual spend by year and a five year forward plan. Standard sets for a let cottage, holiday let, commercial unit, farmhouse with private drainage, and woodland and estate. |
+
+Optional settings: `ESTATE_REPLY_TO` (where tenant replies go), `ESTATE_OFFICE_PHONE` (shown in emails), `ESTATE_LANDLORD_OMBUDSMAN` (named in complaint letters once the private landlord ombudsman exists).
+
 ### Security and backups
 
 - Two-step sign-in: each person can turn it on under their name (Microsoft or Google Authenticator), with eight one-off recovery codes. The owner can require it for everyone on the Team screen, and reset it for someone who loses their phone.

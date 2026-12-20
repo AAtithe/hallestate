@@ -314,6 +314,9 @@ const repairs = {
     { key: "photos", label: "Photos", type: "list", group: "Work", help: "One link per line, with the date taken in the file name if you can." },
     { key: "remarks", label: "Notes", type: "textarea", group: "Work" },
     { key: "toConfirm", label: "To confirm", type: "bool", group: "Work", help: "Loaded from an old document; someone still has to check it." },
+    // The tenant case this repair belongs to (cases.js). The repair holds the
+    // work and its deadlines; the case holds the conversation with the tenant.
+    { key: "case", label: "Tenant case", type: "ref", ref: "cases", group: "Work" },
     { key: "nextDeadline", label: "Next deadline", type: "date", computed: true },
     { key: "daysOpen", label: "Days open", type: "number", computed: true },
   ],
@@ -670,6 +673,8 @@ module.exports = {
   STEPS,
   isWorkingDay,
   addWorkingDays,
+  addDays,
+  isOpen,
   isHazard,
   deadlines,
   deadlinesFor,
