@@ -53,7 +53,11 @@ function call(handler, { method = "GET", query = {}, body, cookie, headers = {} 
 function cookieFrom(res) {
   return String(res.headers["set-cookie"]).split(";")[0];
 }
+// Two-step sign-in is on by default; these tests are not about it, so they
+// start as if the owner had turned it off (see tests/helpers.js).
 async function signIn(email = "owner@example.com", password = "owner-password-1") {
+  const { store } = require("../api/_lib/store");
+  if (!(await store.getDoc("settings:security"))) await store.setDoc("settings:security", { requireMfa: false });
   const res = await call(admin, { method: "POST", query: { r: "login" }, body: { email, password } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return cookieFrom(res);

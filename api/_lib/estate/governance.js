@@ -105,10 +105,10 @@ async function loadSafe(ctx, regName) {
 // Summaries are worked out once per request, however many risks ask for them.
 const summaryCache = new WeakMap();
 
-function canSeeArea(ctx, area) {
+// A module's figures only for people who may view its permission group.
+function canSeeModule(ctx, name) {
   if (!ctx.user) return true; // no user: an internal call, such as the digest
-  const auth = require("../auth");
-  return auth.canSee(ctx.user, area);
+  return require("../permissions").canModule(ctx.user, name, "view");
 }
 
 function moduleSummary(ctx, name) {
@@ -119,7 +119,7 @@ function moduleSummary(ctx, name) {
       // Lazy: index.js requires this file, so it can't be required at the top.
       const E = require("./index");
       const mod = E.MODULES.find((m) => m.name === name);
-      if (!mod || typeof mod.summary !== "function" || !canSeeArea(ctx, mod.area)) return null;
+      if (!mod || typeof mod.summary !== "function" || !canSeeModule(ctx, mod.name)) return null;
       try {
         return await mod.summary(ctx);
       } catch (err) {
@@ -328,8 +328,9 @@ async function riskMatrix({ ctx }) {
 // person may see, the calendar position, the risks and the actions due.
 async function boardPack({ user, ctx }) {
   const E = require("./index");
-  const auth = require("../auth");
-  const visible = E.MODULES.filter((m) => auth.canSee(user, m.area));
+  const P = require("../permissions");
+  // Sections only for the groups this person may view.
+  const visible = E.MODULES.filter((m) => P.canModule(user, m.name, "view"));
   const modules = {};
   const items = [];
   for (const mod of visible) {

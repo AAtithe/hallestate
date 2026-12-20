@@ -2,11 +2,14 @@
 // The estate registers behind /admin/: property and tenancies, compliance,
 // grants and people. Same sign-in and safeguards as /api/admin.
 //
-// Access: a person needs the "estate" area for property, compliance and
-// grants, and the "people" area for the people register. Owners see all.
+// Access: every register and module belongs to a permission group
+// (api/_lib/permissions.js). Reading needs view, changing needs edit, deleting
+// is owner only. Documents are checked one by one: a document is visible only
+// to people who can view every record it is attached to.
 
 const { store, isStoreConfigured } = require("./_lib/store");
 const auth = require("./_lib/auth");
+const P = require("./_lib/permissions");
 const core = require("./_lib/estate/core");
 const E = require("./_lib/estate");
 const importer = require("./_lib/estate/importer");
@@ -48,22 +51,60 @@ async function audit(user, action, ref, detail) {
   }
 }
 
-function registerFor(q, user) {
+const DOCS = "docs";
+function docs() {
+  return require("./_lib/estate/documents");
+}
+
+function registerFor(q, user, level = "view") {
   const reg = E.REGISTERS[q.reg];
   if (!reg) deny(400, "Unknown register.");
-  if (!auth.canSee(user, reg.area)) deny(403, "You don't have access to that register.");
+  if (!P.canRegister(user, reg.name, "view")) deny(403, "You don't have access to that register.");
+  if (!P.canRegister(user, reg.name, level)) deny(403, "You can view this register but not change it.");
   return reg;
 }
 
-async function loadItem(q, user) {
-  const reg = registerFor(q, user);
+// A document record is checked on its own links as well as the register.
+async function loadItem(q, user, level, ctx) {
+  const reg = registerFor(q, user, level);
   const rec = await store.get(E.collection(reg.name), String(q.id || ""));
   if (!rec) deny(404, "Record not found.");
+  if (reg.name === DOCS) {
+    if (!docs().canOpen(user, rec, ctx)) deny(403, "This document is attached to a record you don't have access to.");
+    if (level === "edit" && !docs().canEdit(user, rec, ctx)) deny(403, "You can view this document but not change it.");
+  }
   return { reg, rec };
 }
 
 function visibleModules(user) {
-  return E.MODULES.filter((m) => auth.canSee(user, m.area));
+  return E.MODULES.filter((m) => P.canModule(user, m.name, "view"));
+}
+
+// A record page's related panels, minus any named after a register the person
+// cannot view (a property's tenancies for someone with maintenance only, say).
+const RELATED_ALIASES = { receipts: "rentReceipts", otherRepairs: "repairs", repair: "repairs", otherInspections: "inspections", jobs: "workOrders", otherJobs: "workOrders", plan: "maintenancePlans", grant: "grants", earlier: "certificates" };
+function visibleRelated(user, related) {
+  if (!related || typeof related !== "object" || Array.isArray(related)) return related;
+  const out = {};
+  for (const [k, v] of Object.entries(related)) {
+    const regName = E.REGISTERS[k] ? k : RELATED_ALIASES[k];
+    if (regName && regName !== DOCS && !P.canRegister(user, regName, "view")) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+// Calendar items that point at a record the person cannot view are left out.
+async function visibleItem(user, item, ctx) {
+  const ref = item && item.ref;
+  if (!ref || !ref.reg || P.isOwner(user)) return true;
+  if (!E.REGISTERS[ref.reg]) return true;
+  if (!P.canRegister(user, ref.reg, "view")) return false;
+  if (ref.reg === DOCS) {
+    const rec = (await ctx.load(DOCS)).find((d) => d.id === ref.id);
+    return Boolean(rec) && docs().canOpen(user, rec, ctx);
+  }
+  return true;
 }
 
 function matches(reg, rec, needle) {
@@ -82,7 +123,9 @@ async function calendar(ctx, user, from, to) {
   for (const mod of visibleModules(user)) {
     if (!mod.obligations) continue;
     try {
-      for (const o of await mod.obligations(ctx)) items.push({ ...o, module: mod.name, urgency: core.urgency(o.date, ctx.today) });
+      for (const o of await mod.obligations(ctx)) {
+        if (await visibleItem(user, o, ctx)) items.push({ ...o, module: mod.name, urgency: core.urgency(o.date, ctx.today) });
+      }
     } catch (err) {
       console.error("Obligations failed", mod.name, err);
       items.push({ date: ctx.today, title: `The ${mod.name} register could not be checked`, kind: "error", module: mod.name, urgency: "due" });
@@ -113,14 +156,15 @@ async function withRefNames(reg, records, ctx) {
 const routes = {
   "GET meta": async ({ user }) => ({
     registers: Object.values(E.REGISTERS)
-      .filter((r) => auth.canSee(user, r.area))
-      .map(core.describe),
+      .filter((r) => P.canRegister(user, r.name, "view"))
+      .map((r) => ({ ...core.describe(r), canEdit: P.canRegister(user, r.name, "edit") })),
     modules: visibleModules(user).map((m) => m.name),
   }),
 
   "GET list": async ({ user, q, ctx }) => {
     const reg = registerFor(q, user);
     let list = await ctx.load(reg.name);
+    if (reg.name === DOCS) list = list.filter((d) => docs().canOpen(user, d, ctx));
     if (q.archived !== "1") list = list.filter((r) => !r.archived);
     if (q.q) {
       const needle = String(q.q).toLowerCase();
@@ -136,15 +180,17 @@ const routes = {
   },
 
   "GET item": async ({ user, q, ctx }) => {
-    const { reg, rec } = await loadItem(q, user);
+    const { reg, rec } = await loadItem(q, user, "view", ctx);
     const mod = E.MODULES.find((m) => m.name === reg.module);
-    const related = mod.related ? await mod.related(reg.name, rec, ctx) : undefined;
+    const related = visibleRelated(user, mod.related ? await mod.related(reg.name, rec, ctx) : undefined);
     const [record] = await withRefNames(reg, [{ ...(await E.derived(reg, rec, ctx)), _title: E.title(reg, rec) }], ctx);
     return { record, related };
   },
 
   "POST item": async ({ user, q, body, ctx }) => {
-    const reg = registerFor(q, user);
+    const reg = registerFor(q, user, "edit");
+    // Documents are added by uploading, which checks each attached record.
+    if (reg.name === DOCS && !P.isOwner(user)) deny(403, "Upload documents from the record they belong to.");
     const rec = core.create(reg, body, { by: user.email, ctx });
     if (reg.validateAsync) await reg.validateAsync(rec, ctx);
     await store.put(E.collection(reg.name), rec);
@@ -153,7 +199,7 @@ const routes = {
   },
 
   "PATCH item": async ({ user, q, body, ctx }) => {
-    const { reg, rec } = await loadItem(q, user);
+    const { reg, rec } = await loadItem(q, user, "edit", ctx);
     const next = core.update(reg, rec, body, user.email, { ctx });
     if (reg.validateAsync) await reg.validateAsync(next, ctx);
     if (next.updatedAt !== rec.updatedAt) {
@@ -163,17 +209,17 @@ const routes = {
     return { record: next };
   },
 
-  "POST archive": async ({ user, q, body }) => {
-    const { reg, rec } = await loadItem(q, user);
+  "POST archive": async ({ user, q, body, ctx }) => {
+    const { reg, rec } = await loadItem(q, user, "edit", ctx);
     const next = core.setArchived(rec, body.archived !== false, user.email);
     await store.put(E.collection(reg.name), next);
     await audit(user, next.archived ? "archived" : "restored", rec.id, E.title(reg, rec));
     return { record: next };
   },
 
-  "DELETE item": async ({ user, q }) => {
+  "DELETE item": async ({ user, q, ctx }) => {
     if (user.role !== "owner") deny(403, "Only the owner can delete. Archive it instead.");
-    const { reg, rec } = await loadItem(q, user);
+    const { reg, rec } = await loadItem(q, user, "edit", ctx);
     // A document's file lives in SharePoint or Blob; its own delete removes both.
     if (reg.name === "docs") deny(400, "Use \"Delete document and file\" on the document's page.");
     await store.remove(E.collection(reg.name), rec.id);
@@ -181,8 +227,8 @@ const routes = {
     return { ok: true };
   },
 
-  "POST note": async ({ user, q, body }) => {
-    const { reg, rec } = await loadItem(q, user);
+  "POST note": async ({ user, q, body, ctx }) => {
+    const { reg, rec } = await loadItem(q, user, "edit", ctx);
     const next = core.addNote(rec, body.text, user.email);
     await store.put(E.collection(reg.name), next);
     return { record: next };
@@ -208,7 +254,8 @@ const routes = {
 
   "GET export": async ({ req, res, user, q, ctx }) => {
     const reg = registerFor(q, user);
-    const list = await ctx.load(reg.name);
+    let list = await ctx.load(reg.name);
+    if (reg.name === DOCS) list = list.filter((d) => docs().canOpen(user, d, ctx));
     await audit(user, "exported", null, reg.label);
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="estate-${reg.name}-${ctx.today}.csv"`);
@@ -226,7 +273,8 @@ const routes = {
 
   // body: { csv: "text" } or { rows: [{...}] }, and commit: true to save.
   "POST import": async ({ user, q, body, ctx }) => {
-    const reg = registerFor(q, user);
+    const reg = registerFor(q, user, "edit");
+    if (reg.name === DOCS && !P.isOwner(user)) deny(403, "Upload documents from the record they belong to.");
     const result = await importer.run(reg, body, { ctx, by: user.email, commit: body.commit === true });
     if (body.commit === true && result.saved) await audit(user, "imported", null, `${result.saved} ${reg.label.toLowerCase()}`);
     return result;
@@ -237,8 +285,11 @@ const routes = {
 for (const mod of E.MODULES) {
   for (const [key, fn] of Object.entries(mod.routes || {})) {
     if (routes[key]) throw new Error(`Route ${key} from ${mod.name} clashes`);
+    const [method] = key.split(" ");
     routes[key] = async (call) => {
-      if (!auth.canSee(call.user, mod.area)) deny(403, "You don't have access to that.");
+      if (!P.canRoute(call.user, method, key, mod.name)) {
+        deny(403, method !== "GET" && P.canRoute(call.user, "GET", key, mod.name) ? "You can view this but not change it." : "You don't have access to that.");
+      }
       return fn(call);
     };
   }

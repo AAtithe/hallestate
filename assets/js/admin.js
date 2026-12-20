@@ -20,14 +20,6 @@
     firewood: { business: "woodlands", path: "firewood", statuses: ["new", "scheduled", "delivered", "cancelled"] },
     shop: { business: "orchards", path: "shop", statuses: ["new", "packed", "fulfilled", "cancelled", "refunded"] },
   };
-  // Every access area a person can be given, for the Team screen.
-  var AREAS = {
-    halecat: "Halecat House",
-    woodlands: "Witherslack Woodlands",
-    orchards: "Witherslack Orchards",
-    estate: "Estate registers (property, compliance, grants)",
-    people: "People register",
-  };
   var METHODS = [["card", "Card"], ["bacs", "BACS"], ["cash", "Cash"], ["cheque", "Cheque"], ["stripe", "Stripe"], ["other", "Other"]];
 
   // ------------------------------------------------------------------------
@@ -104,8 +96,78 @@
   function pill(status) {
     return h("span", { class: "pill " + status, text: cap(status) });
   }
+  // Permission groups: what a person can view or edit. The session user
+  // carries `permissions` ({ group: "view" | "edit" }); people saved before
+  // groups existed carry `businesses` instead, mapped the same way the server
+  // maps them so the menus agree with what the server allows.
+  var BUSINESS_GROUPS = ["bookings", "firewood", "shop"];
+  var ESTATE_GROUPS = ["lettings", "maintenance", "compliance", "land", "grants", "finance", "governance"];
+  var AREA_GROUPS = { halecat: ["bookings"], woodlands: ["firewood"], orchards: ["shop"], estate: ESTATE_GROUPS, people: ["people"] };
+  function permissionsOf(u) {
+    if (!u) return {};
+    if (u.permissions && typeof u.permissions === "object") return u.permissions;
+    var out = {};
+    (u.businesses || []).forEach(function (b) { (AREA_GROUPS[b] || []).forEach(function (g) { out[g] = "edit"; }); });
+    return out;
+  }
+  function isOwner() {
+    return Boolean(me && me.role === "owner");
+  }
+  function can(group, level) {
+    if (!me) return false;
+    if (isOwner()) return true;
+    var p = permissionsOf(me)[group];
+    if (p !== "view" && p !== "edit") return false;
+    return level === "edit" ? p === "edit" : true;
+  }
+  function canAny(groups, level) {
+    return groups.some(function (g) { return can(g, level); });
+  }
+  // Older callers ask by business area ("halecat", "estate", "people").
   function canSee(b) {
-    return me && (me.role === "owner" || (me.businesses || []).indexOf(b) !== -1);
+    if (!me) return false;
+    if (isOwner()) return true;
+    return AREA_GROUPS[b] ? canAny(AREA_GROUPS[b]) : false;
+  }
+  // The groups, levels and ready-made roles. Asked once; if the server does
+  // not answer the route yet, the list below stands in.
+  var FALLBACK_META = {
+    groups: [
+      { key: "bookings", label: "Bookings", description: "Halecat House bookings and its website settings." },
+      { key: "firewood", label: "Firewood", description: "Woodlands firewood orders and settings." },
+      { key: "shop", label: "Shop", description: "Orchards shop orders and settings." },
+      { key: "lettings", label: "Lettings", description: "Properties, tenancies, rent reviews, leases, tenant cases and letters." },
+      { key: "maintenance", label: "Maintenance", description: "Repairs, inspections and planned maintenance." },
+      { key: "compliance", label: "Compliance", description: "Certificates, obligations and insurance." },
+      { key: "land", label: "Land", description: "Land parcels and the map." },
+      { key: "grants", label: "Grants", description: "Grants, grant payments and evidence." },
+      { key: "finance", label: "Finance", description: "Rent received, Xero, takings, customers and exports." },
+      { key: "governance", label: "Governance", description: "Risks, decisions and the board pack." },
+      { key: "people", label: "People", description: "Staff and tickets." },
+    ],
+    levels: ["none", "view", "edit"],
+    presets: [
+      { key: "estate-manager", label: "Estate manager", permissions: { lettings: "edit", maintenance: "edit", compliance: "edit", land: "edit", grants: "edit", finance: "edit", governance: "edit", people: "view" } },
+      { key: "lettings", label: "Lettings", permissions: { lettings: "edit", maintenance: "edit", compliance: "view", finance: "view" } },
+      { key: "maintenance", label: "Maintenance", permissions: { maintenance: "edit", lettings: "view", compliance: "view" } },
+      { key: "grants-officer", label: "Grants officer", permissions: { grants: "edit", land: "edit", compliance: "view", governance: "view" } },
+      { key: "woodyard", label: "Woodyard", permissions: { firewood: "edit", maintenance: "view", land: "view" } },
+      { key: "halecat", label: "Halecat House", permissions: { bookings: "edit", maintenance: "view" } },
+      { key: "orchards", label: "Orchards", permissions: { shop: "edit" } },
+      { key: "accountant", label: "Accountant", permissions: { finance: "view", lettings: "view", grants: "view", bookings: "view", firewood: "view", shop: "view", governance: "view" } },
+      { key: "board", label: "Board", permissions: { bookings: "view", firewood: "view", shop: "view", lettings: "view", maintenance: "view", compliance: "view", land: "view", grants: "view", finance: "view", governance: "view" } },
+      { key: "hr", label: "HR", permissions: { people: "edit" } },
+      { key: "custom", label: "Custom", permissions: {} },
+    ],
+  };
+  var metaPromise = null;
+  function permissionsMeta() {
+    if (!metaPromise) {
+      metaPromise = api("GET", "permissions").then(function (m) {
+        return m && m.groups && m.groups.length ? m : FALLBACK_META;
+      }).catch(function () { metaPromise = null; return FALLBACK_META; });
+    }
+    return metaPromise;
   }
   function field(label, input) {
     return h("label", null, label, input);
@@ -140,7 +202,7 @@
     }
     return fetch((base || "/api/admin/") + "?" + qs, opts).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
-        if (r.status === 401 && ["login", "mfa", "resetpassword", "resetrequest"].indexOf(route) === -1) {
+        if (r.status === 401 && ["login", "mfa", "resetpassword", "resetrequest", "inviteinfo", "inviteaccept"].indexOf(route) === -1) {
           me = null;
           render();
         }
@@ -185,12 +247,16 @@
       api("POST", "logout").then(function () { me = null; location.hash = "#/"; render(); });
     } });
   }
+  // Each link shows only to someone who can view what it opens.
   function navSections() {
-    var biz = [["#/", "Overview"]];
+    var biz = [];
+    if (canAny(BUSINESS_GROUPS)) biz.push(["#/", "Overview"]);
     Object.keys(BUSINESS).forEach(function (b) {
       if (canSee(b)) biz.push(["#/" + BUSINESS[b].path, BUSINESS[b].plural]);
     });
-    biz.push(["#/customers", "Customers"], ["#/settings", "Settings"], ["#/export", "Exports"]);
+    if (can("finance")) biz.push(["#/customers", "Customers"]);
+    if (canAny(BUSINESS_GROUPS)) biz.push(["#/settings", "Settings"]);
+    if (can("finance")) biz.push(["#/export", "Exports"]);
     var sections = [["Businesses", biz]];
     var more = window.EstateUI && window.EstateUI.sideNav ? window.EstateUI.sideNav() : [];
     sections = sections.concat(more || []);
@@ -200,11 +266,9 @@
     ext.nav.forEach(function (n) {
       if ((!n.area || canSee(n.area)) && !seen[n.href]) biz.push([n.href, n.text]);
     });
-    var admin = [];
-    if (me.role === "owner") admin.push(["#/team", "Team"], ["#/activity", "Activity"], ["#/backups", "Backups"]);
-    admin.push(["#/account", "Account"]);
-    sections.push(["Admin", admin]);
-    return sections;
+    // Admin is for owners; everyone reaches their account from their name.
+    if (isOwner()) sections.push(["Admin", [["#/team", "Team"], ["#/activity", "Activity"], ["#/backups", "Backups"], ["#/account", "Account"]]]);
+    return sections.filter(function (sec) { return sec[1].length; });
   }
   function activeHref(sections) {
     var hash = location.hash || "#/";
@@ -273,14 +337,15 @@
     var parts = location.hash.replace(/^#\/?/, "").split("/");
     var page = parts[0] || "";
     if (page === "reset" && parts[1]) return showReset(parts[1]);
+    // Accepting an invitation needs no session (assets/js/team.js).
+    if (page === "invite" && parts[1] && ext.pages.invite) return ext.pages.invite(parts.slice(1));
     if (!me) return showLogin();
     if (me.mfaSetupRequired) return mfaSetupPage(true);
-    if (page === "") return overview();
+    if (page === "") return canAny(BUSINESS_GROUPS) ? overview() : landing();
     if (ext.pages[page]) return ext.pages[page](parts.slice(1));
     if (page === "customers") return customersPage();
     if (page === "settings") return settingsPage(parts[1]);
     if (page === "export") return exportPage();
-    if (page === "team") return teamPage();
     if (page === "activity") return activityPage();
     if (page === "account") return accountPage();
     if (page === "backups") return backupsPage();
@@ -289,6 +354,15 @@
     if (kind && parts[1]) return recordPage(kind, decodeURIComponent(parts[1]));
     if (kind) return listPage(kind);
     show(h("h1", { text: "Not found" }), h("p", null, h("a", { href: "#/", text: "Back to the overview" })));
+  }
+
+  // Someone with no business to run starts on the first page they can use.
+  function landing() {
+    var first = null;
+    navSections().some(function (sec) { first = sec[1][0] && sec[1][0][0]; return Boolean(first); });
+    if (first && first !== "#/") return location.replace(first);
+    show(h("h1", { text: "Welcome" }),
+      h("p", { class: "muted", text: "Nothing has been shared with you yet. Ask the estate office to give you access." }));
   }
 
   // Signed-out screens: the estate's mark and name over a quiet panel.
@@ -946,51 +1020,7 @@
   // Team, activity, account
   // ------------------------------------------------------------------------
 
-  function businessChecks(selected) {
-    return h("div", { class: "row" }, Object.keys(AREAS).map(function (b) {
-      return h("label", { class: "check" }, h("input", { type: "checkbox", name: "b-" + b, checked: (selected || []).indexOf(b) !== -1 }), AREAS[b]);
-    }));
-  }
-  function readChecks(el) {
-    return Object.keys(AREAS).filter(function (b) { return el["b-" + b].checked; });
-  }
-
-  function teamPage() {
-    show(h("h1", { text: "Team" }), h("p", { class: "muted", text: "Loading…" }));
-    api("GET", "users").then(function (res) {
-      var rows = res.users.map(function (u) {
-        var actions = u.fromEnv ? h("span", { class: "small muted", text: "Main owner, set in Vercel" }) : h("div", null,
-          h("button", { type: "button", class: "link", text: u.active ? "Switch off" : "Switch on", onclick: function () {
-            api("PATCH", "user", { id: u.id }, { active: !u.active }).then(teamPage).catch(function (e) { toast(e.message); });
-          } }), " · ",
-          h("button", { type: "button", class: "link", text: "Reset password", onclick: function () {
-            var pw = prompt("New password for " + u.email + " (10 or more characters). Tell them it, and ask them to change it under their name.");
-            if (pw) api("PATCH", "user", { id: u.id }, { password: pw }).then(function () { toast("Password reset."); }).catch(function (e) { toast(e.message); });
-          } }), " · ",
-          h("button", { type: "button", class: "link", text: "Change access", onclick: function () { editAccess(u); } }),
-          u.mfaOn ? [" · ", h("button", { type: "button", class: "link", text: "Reset two-step", onclick: function () {
-            if (!confirm("Reset two-step sign-in for " + u.email + "? They are signed out and set it up again with a new key.")) return;
-            api("POST", "mfareset", { id: u.id }).then(function () { toast("Two-step reset."); teamPage(); }).catch(function (e) { toast(e.message); });
-          } })] : null);
-        return h("tr", null, h("td", { text: u.name }), h("td", { text: u.email }), h("td", { text: u.role === "owner" ? "Owner (everything)" : (u.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") || "Nothing yet") }),
-          h("td", { text: u.active ? "Active" : "Switched off" }), h("td", { text: u.mfaOn ? "On" : "Off" }), h("td", null, actions));
-      });
-      var err = errorLine();
-      var form = h("form", { class: "panel" }, h("h3", { text: "Add someone" }),
-        h("div", { class: "grid" }, field("Name", h("input", { name: "name", required: true })), field("Email", h("input", { type: "email", name: "email", required: true })),
-          field("First password", h("input", { name: "password", required: true, minlength: 10 })), field("Role", select("role", [["manager", "Manager (chosen businesses)"], ["owner", "Owner (everything)"]], "manager"))),
-        h("br"), h("p", { class: "small muted", text: "A manager sees and runs only the businesses ticked:" }), businessChecks([]),
-        h("br"), h("button", { type: "submit", text: "Add" }), err);
-      submitter(form, err, function () {
-        var el = form.elements;
-        return api("POST", "users", null, { name: el.name.value, email: el.email.value, password: el.password.value, role: el.role.value, businesses: readChecks(el) }).then(function () { toast("Added."); teamPage(); });
-      });
-      show(h("h1", { text: "Team" }),
-        h("p", { class: "muted", text: "Give each person their own sign-in, with only the businesses they run. Switching someone off, or changing their access, signs them out at once." }),
-        h("div", { class: "table-wrap" }, h("table", null, h("thead", null, h("tr", null, ["Name", "Email", "Can see", "", "Two-step", ""].map(function (t) { return h("th", { text: t }); }))), h("tbody", null, rows))),
-        h("br"), securityPanel(), h("br"), form);
-    }).catch(function (e) { show(h("h1", { text: "Team" }), h("p", { class: "error", text: e.message })); });
-  }
+  // The Team screen lives in assets/js/team.js (EstateAdmin.page("team")).
 
   // "Require two-step for everyone", owner only.
   function securityPanel() {
@@ -1004,21 +1034,10 @@
           toast(s.requireMfa ? "Everyone now needs two-step sign-in." : "Two-step sign-in is now optional.");
         }).catch(function (e) { check.checked = !check.checked; setError(err, e.message); });
       });
-      append(box, h("label", { class: "check" }, check, "Require two-step sign-in for everyone"),
-        h("p", { class: "small muted", text: "Anyone without it is asked to set it up straight after signing in, and can do nothing else until they have. Turn it on for yourself first, under your name." }), err);
+      append(box, [h("label", { class: "check" }, check, "Require two-step sign-in for everyone"),
+        h("p", { class: "small muted", text: "On unless you turn it off. Anyone without it is asked to set it up straight after signing in, and can do nothing else until they have. Turn it on for yourself first, under your name." }), err]);
     }).catch(function (e) { append(box, h("p", { class: "error", text: e.message })); });
     return box;
-  }
-
-  function editAccess(u) {
-    var err = errorLine();
-    var form = h("form", { class: "panel" }, h("h3", { text: "Access for " + u.name }),
-      field("Role", select("role", [["manager", "Manager (chosen businesses)"], ["owner", "Owner (everything)"]], u.role)), h("br"), businessChecks(u.businesses),
-      h("br"), h("button", { type: "submit", text: "Save" }), " ", h("a", { href: "#/team", class: "button secondary", text: "Cancel", onclick: function (e) { e.preventDefault(); teamPage(); } }), err);
-    submitter(form, err, function () {
-      return api("PATCH", "user", { id: u.id }, { role: form.elements.role.value, businesses: readChecks(form.elements) }).then(function () { toast("Saved."); teamPage(); });
-    });
-    show(h("h1", { text: "Team" }), form);
   }
 
   function activityPage() {
@@ -1046,10 +1065,24 @@
     });
     var twoStep = h("div", { class: "panel" }, h("h3", { text: "Two-step sign-in" }), h("p", { class: "muted", text: "Loading…" }));
     show(h("h1", { text: me.name || me.email }),
-      h("p", { class: "muted", text: me.email + ". " + (me.role === "owner" ? "Owner: you see everything." : "You can see " + me.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") + ".") }),
+      h("p", { class: "muted", text: me.email + ". " + (me.role === "owner" ? "Owner: you see everything." : accessLine()) }),
       me.fromEnv ? h("p", { class: "info-box", text: "Your password is set in Vercel as ESTATE_OWNER_PASSWORD_HASH. Run npm run hash-password to make a new one." }) : form,
       h("br"), twoStep);
     drawTwoStep(twoStep);
+  }
+
+  // "You can change Lettings and Maintenance. You can see Compliance."
+  function accessLine() {
+    var p = permissionsOf(me), edit = [], view = [];
+    FALLBACK_META.groups.forEach(function (g) {
+      if (p[g.key] === "edit") edit.push(g.label);
+      else if (p[g.key] === "view") view.push(g.label);
+    });
+    if (!edit.length && !view.length) return "Nothing has been shared with you yet.";
+    return (edit.length ? "You can change " + listWords(edit) + ". " : "") + (view.length ? "You can see " + listWords(view) + "." : "");
+  }
+  function listWords(list) {
+    return list.length < 2 ? list.join("") : list.slice(0, -1).join(", ") + " and " + list[list.length - 1];
   }
 
   function drawTwoStep(box) {
@@ -1198,6 +1231,17 @@
     date: date, when: when, todayIso: todayIso, cap: cap, field: field, select: select,
     errorLine: errorLine, setError: setError, submitter: submitter, stat: stat,
     canSee: canSee, me: function () { return me; },
+    // can("lettings") or can("lettings", "edit"): owners can do everything.
+    can: function (group, level) { return can(group, level || "view"); },
+    canAny: function (groups, level) { return canAny(groups, level || "view"); },
+    permissionsOf: permissionsOf, permissionsMeta: permissionsMeta, listWords: listWords,
+    estateGroups: ESTATE_GROUPS.slice(), businessGroups: BUSINESS_GROUPS.slice(),
+    // For assets/js/team.js: /api/admin calls, the sign-in layout, the
+    // two-step setting, and starting a session after an invitation.
+    adminApi: function (method, route, params, payload) { return api(method, route, params, payload); },
+    loginBox: loginBox, securityPanel: securityPanel, pill: pill,
+    signedIn: function (user) { me = user; },
+    ready: function () { return ready; },
     // Calls /api/estate the same way api() calls /api/admin.
     api: function (method, route, params, payload) { return estateApi(method, route, params, payload); },
     exportUrl: function (route, params) {

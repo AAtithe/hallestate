@@ -3,11 +3,13 @@
 // Vercel project small; the route is a query parameter so it works the same on
 // every domain and in `npm run dev`.
 //
-// Every route except session and login needs a signed-in person, and every
-// record is checked against the businesses that person may see.
+// Every route except session and login needs a signed-in person. Each route
+// checks a permission group (api/_lib/permissions.js): reading needs view,
+// changing needs edit, and team, activity, backups and security are owner only.
 
 const { store, isStoreConfigured } = require("./_lib/store");
 const auth = require("./_lib/auth");
+const P = require("./_lib/permissions");
 const settings = require("./_lib/settings");
 const R = require("./_lib/records");
 const { notifyCustomer } = require("./_lib/notify");
@@ -57,15 +59,25 @@ async function audit(user, action, ref, detail) {
   }
 }
 
-function kindOf(q, user) {
+// The permission group for a trading business: halecat -> bookings and so on.
+function groupOf(business) {
+  return P.AREA_GROUP[business] || "owner";
+}
+
+function needs(user, group, level) {
+  if (!P.can(user, group, level)) deny(403, level === "edit" ? "You can view this but not change it." : "You don't have access to that.");
+}
+
+function kindOf(q, user, level = "view") {
   const kind = q.kind;
   if (!R.KINDS[kind]) deny(400, "Unknown record type.");
-  if (!auth.canSee(user, R.KINDS[kind].business)) deny(403, "You don't have access to that business.");
+  if (!P.can(user, groupOf(R.KINDS[kind].business), "view")) deny(403, "You don't have access to that business.");
+  needs(user, groupOf(R.KINDS[kind].business), level);
   return kind;
 }
 
-async function loadRecord(q, user) {
-  const kind = kindOf(q, user);
+async function loadRecord(q, user, level = "view") {
+  const kind = kindOf(q, user, level);
   const rec = await store.get(R.KINDS[kind].collection, String(q.id || ""));
   if (!rec) deny(404, "Record not found.");
   return rec;
@@ -74,7 +86,7 @@ async function loadRecord(q, user) {
 async function allRecords(user) {
   const out = [];
   for (const kind of Object.keys(R.KINDS)) {
-    if (!auth.canSee(user, R.KINDS[kind].business)) continue;
+    if (!P.can(user, groupOf(R.KINDS[kind].business), "view")) continue;
     out.push(...(await store.list(R.KINDS[kind].collection)));
   }
   return out;
@@ -88,14 +100,77 @@ function requireOwner(user) {
   if (user.role !== "owner") deny(403, "Only the owner can do that.");
 }
 
-// The person as the browser sees them, with their two-step state.
+// The person as the browser sees them, with their two-step state, role and
+// effective permissions (publicUser adds those two).
 async function describeUser(user, setupRequired) {
   if (!user) return null;
   return { ...auth.publicUser(user), mfaOn: auth.mfaOn(await auth.getMfa(user)), mfaSetupRequired: Boolean(setupRequired) };
 }
 
+const DAY = 24 * 3600 * 1000;
+const INACTIVE_DAYS = 90;
+
+function statusOf(u) {
+  if (u.status === "invited") return "invited";
+  return u.active ? "active" : "switched-off";
+}
+
+// One row of the Team screen. Flags are only raised for people who can sign
+// in: an invited person has not signed in by definition.
+async function teamRow(u) {
+  const pub = auth.publicUser(u);
+  const mfaEnabled = auth.mfaOn(await auth.getMfa(u));
+  const lastSignIn = await auth.lastSignIn(u);
+  const status = statusOf(u);
+  const inactiveDays = lastSignIn ? Math.floor((Date.now() - Date.parse(lastSignIn)) / DAY) : null;
+  const flags = [];
+  if (status === "active") {
+    if (inactiveDays !== null && inactiveDays >= INACTIVE_DAYS) flags.push("inactive-90-days");
+    if (!mfaEnabled) flags.push("no-two-step");
+    if (!lastSignIn) flags.push("never-signed-in");
+  }
+  return {
+    ...pub,
+    mfaOn: mfaEnabled,
+    status,
+    mfaEnabled,
+    lastSignIn,
+    createdAt: u.createdAt || null,
+    invitedAt: u.invitedAt || null,
+    inviteExpires: u.inviteExpires || null,
+    inactiveDays,
+    flags,
+  };
+}
+
+// What the owner asked for: a preset, a permissions map, or (from older
+// screens) a list of businesses. Returns undefined when none was given.
+function permissionsFrom(b) {
+  if (b.preset !== undefined && b.preset !== null && b.preset !== "" && b.preset !== "custom") {
+    const p = P.preset(String(b.preset));
+    if (!p) deny(400, "Please choose a role from the list.");
+    return p;
+  }
+  if (b.permissions !== undefined) {
+    try {
+      return P.clean(b.permissions);
+    } catch (err) {
+      deny(400, err.message);
+    }
+  }
+  if (b.businesses !== undefined) return P.clean(P.effective({ role: "member", businesses: cleanBusinesses(b.businesses) }));
+  if (b.preset === "custom") return {};
+  return undefined;
+}
+
+function describePermissions(perms) {
+  const list = Object.entries(perms).filter(([, v]) => v !== "none").map(([k, v]) => `${k} ${v}`);
+  return list.length ? list.join(", ") : "no access";
+}
+
 async function signedIn(req, res, user, how) {
   auth.startSession(req, res, user);
+  await auth.noteSignIn(user);
   await audit(user, "signed in", null, how);
   const sec = await auth.securitySettings();
   const mfaOn = auth.mfaOn(await auth.getMfa(user));
@@ -172,7 +247,8 @@ const routes = {
     // Check a password even for an unknown email, so timing gives nothing away.
     dummyHash = dummyHash || auth.hashPassword("not-a-real-password");
     const ok = auth.verifyPassword(String(b.password || ""), user ? user.passwordHash : dummyHash);
-    if (!user || !ok || !user.active) deny(401, "That email and password don't match.");
+    // Invited people have no password until they accept, so they cannot sign in.
+    if (!user || !ok || !auth.mayUse(user)) deny(401, "That email and password don't match.");
     // With two-step on, the password only earns a five-minute ticket; the
     // session starts once the code is right.
     if (auth.mfaOn(await auth.getMfa(user))) return { mfa: true, ticket: auth.mfaTicket(user) };
@@ -384,9 +460,13 @@ const routes = {
 
   "GET summary": async (req, res, user) => {
     const s = R.summary(await allRecords(user), today());
-    for (const b of auth.BUSINESSES) if (!auth.canSee(user, b)) delete s[b];
+    for (const b of SETTINGS_BUSINESSES) if (!P.can(user, groupOf(b), "view")) delete s[b];
+    // Takings are money: finance only.
+    if (!P.can(user, "finance", "view")) delete s.takings;
     return s;
   },
+
+  "GET permissions": async () => P.meta(),
 
   "GET records": async (req, res, user) => {
     const q = query(req);
@@ -407,7 +487,7 @@ const routes = {
 
   "POST records": async (req, res, user) => {
     const q = query(req);
-    const kind = kindOf(q, user);
+    const kind = kindOf(q, user, "edit");
     const config = await settings.load(R.KINDS[kind].business);
     const rec = R.create(kind, body(req), config, { by: user.email, source: "manual" });
     if (kind === "booking" && rec.status === "confirmed") {
@@ -427,7 +507,7 @@ const routes = {
   },
 
   "PATCH record": async (req, res, user) => {
-    const rec = await loadRecord(query(req), user);
+    const rec = await loadRecord(query(req), user, "edit");
     const b = body(req);
     const config = await settings.load(rec.business);
     const next = R.update(rec, b, config, user.email);
@@ -464,7 +544,7 @@ const routes = {
   },
 
   "POST payment": async (req, res, user) => {
-    const rec = await loadRecord(query(req), user);
+    const rec = await loadRecord(query(req), user, "edit");
     const next = R.addPayment(rec, body(req), user.email);
     await store.put(R.KINDS[rec.kind].collection, next);
     await audit(user, "payment", rec.id, next.history[next.history.length - 1].detail);
@@ -473,7 +553,7 @@ const routes = {
 
   "DELETE payment": async (req, res, user) => {
     const q = query(req);
-    const rec = await loadRecord(q, user);
+    const rec = await loadRecord(q, user, "edit");
     const next = R.removePayment(rec, String(q.payment || ""), user.email);
     await store.put(R.KINDS[rec.kind].collection, next);
     await audit(user, "payment removed", rec.id, next.history[next.history.length - 1].detail);
@@ -481,18 +561,26 @@ const routes = {
   },
 
   "POST note": async (req, res, user) => {
-    const rec = await loadRecord(query(req), user);
+    const rec = await loadRecord(query(req), user, "edit");
     const next = R.addNote(rec, body(req).text, user.email);
     await store.put(R.KINDS[rec.kind].collection, next);
     return { record: withTotals(next) };
   },
 
-  "GET customers": async (req, res, user) => ({ customers: R.customers(await allRecords(user)) }),
+  "GET customers": async (req, res, user) => {
+    needs(user, "finance", "view");
+    return { customers: R.customers(await allRecords(user)) };
+  },
 
   "GET export": async (req, res, user) => {
+    needs(user, "finance", "view");
     const q = query(req);
     let list = await allRecords(user);
-    if (q.kind) list = list.filter((r) => r.kind === kindOf(q, user));
+    // Checked before filtering, so an empty list cannot skip the check.
+    if (q.kind) {
+      const kind = kindOf(q, user);
+      list = list.filter((r) => r.kind === kind);
+    }
     const from = /^\d{4}-\d{2}-\d{2}$/.test(q.from || "") ? q.from : null;
     const to = /^\d{4}-\d{2}-\d{2}$/.test(q.to || "") ? q.to : null;
     let text;
@@ -518,7 +606,7 @@ const routes = {
   "GET settings": async (req, res, user) => {
     const business = query(req).business;
     if (!SETTINGS_BUSINESSES.includes(business)) deny(400, "Unknown business.");
-    if (!auth.canSee(user, business)) deny(403, "You don't have access to that business.");
+    if (!P.can(user, groupOf(business), "view")) deny(403, "You don't have access to that business.");
     const overrides = (await store.getDoc(`settings:${business}`)) || {};
     return { defaults: settings.defaults(business), overrides, live: settings.merge(business, settings.defaults(business), overrides) };
   },
@@ -526,7 +614,8 @@ const routes = {
   "PUT settings": async (req, res, user) => {
     const business = query(req).business;
     if (!SETTINGS_BUSINESSES.includes(business)) deny(400, "Unknown business.");
-    if (!auth.canSee(user, business)) deny(403, "You don't have access to that business.");
+    if (!P.can(user, groupOf(business), "view")) deny(403, "You don't have access to that business.");
+    needs(user, groupOf(business), "edit");
     let saved;
     try {
       saved = await settings.save(business, body(req));
@@ -562,8 +651,9 @@ const routes = {
     requireOwner(user);
     const users = await store.list("users");
     const owner = await auth.findUserById("owner");
-    const out = users.map(auth.publicUser);
-    if (owner) out.unshift({ ...auth.publicUser(owner), mfaOn: auth.mfaOn(await auth.getMfa(owner)) });
+    const out = [];
+    if (owner) out.push(await teamRow(owner));
+    for (const u of users) out.push(await teamRow(u));
     return { users: out };
   },
 
@@ -574,20 +664,24 @@ const routes = {
     if (!isValidEmail(email)) deny(400, "Please check the email address.");
     if (await auth.findUserByEmail(email)) deny(409, "Someone already uses that email.");
     checkPassword(b.password);
+    const perms = permissionsFrom(b) || {};
     const created = {
       id: `u_${require("crypto").randomBytes(6).toString("hex")}`,
       email,
       name: String(b.name || "").trim().slice(0, 100) || email,
-      role: b.role === "owner" ? "owner" : "manager",
-      businesses: cleanBusinesses(b.businesses),
+      role: b.role === "owner" ? "owner" : "member",
+      permissions: perms,
+      // Old-style areas, for anything that still reads them.
+      businesses: P.businessesFor(perms),
       passwordHash: auth.hashPassword(b.password),
       active: true,
+      status: "active",
       sessionVersion: 0,
       createdAt: new Date().toISOString(),
     };
     await store.put("users", created);
-    await audit(user, "added user", created.email, `${created.role}: ${created.businesses.join(", ")}`);
-    return { user: auth.publicUser(created) };
+    await audit(user, "added user", created.email, `${created.role}: ${created.role === "owner" ? "everything" : describePermissions(perms)}`);
+    return { user: await teamRow(created) };
   },
 
   "PATCH user": async (req, res, user) => {
@@ -597,20 +691,33 @@ const routes = {
     const existing = await store.get("users", id);
     if (!existing) deny(404, "User not found.");
     const b = body(req);
+    // An owner cannot lock themselves out by mistake.
+    if (id === user.id && b.role !== undefined && b.role !== "owner") deny(400, "You cannot remove your own owner role. Ask another owner.");
+    if (id === user.id && b.active === false) deny(400, "You cannot switch off your own account.");
     const next = { ...existing };
     if (b.name !== undefined) next.name = String(b.name).trim().slice(0, 100) || existing.name;
-    if (b.role !== undefined) next.role = b.role === "owner" ? "owner" : "manager";
-    if (b.businesses !== undefined) next.businesses = cleanBusinesses(b.businesses);
+    if (b.role !== undefined) next.role = b.role === "owner" ? "owner" : "member";
+    else if (next.role === "manager") next.role = "member";
+    const perms = permissionsFrom(b);
+    if (perms !== undefined) {
+      next.permissions = perms;
+      next.businesses = P.businessesFor(perms);
+    } else if (!next.permissions) {
+      // Saved before groups existed: write the groups their areas meant.
+      next.permissions = P.clean(P.effective({ role: "member", businesses: existing.businesses || [] }));
+    }
     if (b.active !== undefined) next.active = b.active === true;
     if (b.password) {
       checkPassword(b.password);
       next.passwordHash = auth.hashPassword(b.password);
+      // A password set by the owner stands in for accepting an invitation.
+      if (next.status === "invited") next.status = "active";
     }
     // Any change to access or password signs that person out everywhere.
     next.sessionVersion = (existing.sessionVersion || 0) + 1;
     await store.put("users", next);
-    await audit(user, "changed user", next.email, [b.role !== undefined && `role ${next.role}`, b.businesses !== undefined && `access ${next.businesses.join(", ")}`, b.active !== undefined && (next.active ? "active" : "switched off"), b.password && "password reset"].filter(Boolean).join("; "));
-    return { user: auth.publicUser(next) };
+    await audit(user, "changed user", next.email, [b.role !== undefined && `role ${next.role}`, perms !== undefined && `access ${describePermissions(perms)}`, b.active !== undefined && (next.active ? "active" : "switched off"), b.password && "password reset"].filter(Boolean).join("; "));
+    return { user: await teamRow(next) };
   },
 
   "GET activity": async (req, res, user) => {
@@ -628,7 +735,19 @@ function cleanBusinesses(list) {
 }
 
 // Routes that need no session (each checks what it needs itself).
-const OPEN = new Set(["GET session", "POST login", "POST logout", "POST mfa", "POST resetrequest", "POST resetpassword", "GET backup"]);
+// Invitations and other team routes live in api/_lib/team.js. Its
+// publicRoutes run without a session (accepting an invitation).
+const team = require("./_lib/team");
+for (const [key, fn] of Object.entries(team.routes || {})) {
+  if (routes[key]) throw new Error(`Team route ${key} clashes`);
+  routes[key] = fn;
+}
+for (const [key, fn] of Object.entries(team.publicRoutes || {})) {
+  if (routes[key]) throw new Error(`Team route ${key} clashes`);
+  routes[key] = fn;
+}
+
+const OPEN = new Set(["GET session", "POST login", "POST logout", "POST mfa", "POST resetrequest", "POST resetpassword", "GET backup", ...Object.keys(team.publicRoutes || {})]);
 // All someone may do while they still have to set up two-step sign-in.
 const SETUP_ONLY = new Set(["GET session", "POST logout", "POST mfabegin", "POST mfaenable"]);
 

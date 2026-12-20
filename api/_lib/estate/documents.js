@@ -185,8 +185,10 @@ const docsRegister = {
 function isOwner(user) {
   return Boolean(user) && user.role === "owner";
 }
-function canSeeArea(user, area) {
-  return isOwner(user) || ((user && user.businesses) || []).includes(area);
+// Access to the register a link points at, by its permission group
+// (api/_lib/permissions.js). Unknown registers are owner only.
+function canReg(user, regName, level = "view") {
+  return require("../permissions").canRegister(user, regName, level);
 }
 
 // Every record a document belongs to: its links plus its property and tenancy.
@@ -209,7 +211,20 @@ function canOpen(user, rec, ctx) {
   return linksOf(rec).every((l) => {
     const p = parseLink(l);
     const reg = p && ctx.registers[p.reg];
-    return Boolean(reg) && canSeeArea(user, reg.area);
+    return Boolean(reg) && p.reg !== REG && canReg(user, p.reg, "view");
+  });
+}
+
+// Changing a document's details: the person must be able to open it and edit
+// every record it belongs to. An unattached one needs edit somewhere.
+function canEdit(user, rec, ctx) {
+  if (isOwner(user)) return true;
+  if (!canOpen(user, rec, ctx)) return false;
+  const links = linksOf(rec);
+  if (!links.length) return require("../permissions").canAnyEstate(user, "edit");
+  return links.every((l) => {
+    const p = parseLink(l);
+    return Boolean(p && ctx.registers[p.reg]) && canReg(user, p.reg, "edit");
   });
 }
 
@@ -220,8 +235,9 @@ async function checkLink(link, user, ctx) {
   if (!p) core.fail(`"${String(link).slice(0, 60)}" is not a record link. Use register:id, such as tenancies:TN-ABC123.`);
   const reg = ctx.registers[p.reg];
   if (!reg || p.reg === REG) core.fail(`There is no register called ${p.reg}.`);
-  if (!canSeeArea(user, reg.area)) {
-    const err = new Error("You don't have access to that register.");
+  // Attaching a document changes that record's papers, so it needs edit.
+  if (!canReg(user, p.reg, "edit")) {
+    const err = new Error("You can't add documents to that register.");
     err.status = 403;
     throw err;
   }
@@ -247,7 +263,7 @@ async function linkTitles(recs, user, ctx) {
     for (const l of linksOf(rec)) {
       const p = parseLink(l);
       const reg = p && ctx.registers[p.reg];
-      if (!reg || !canSeeArea(user, reg.area)) {
+      if (!reg || !canReg(user, p.reg, "view")) {
         links.push({ link: l, reg: p ? p.reg : "", id: p ? p.id : l, title: p ? p.id : l, hidden: true });
         continue;
       }
@@ -537,7 +553,7 @@ const routes = {
     const p = parseLink(body.link);
     if (!p) core.fail("That is not a record link.");
     const reg = ctx.registers[p.reg];
-    if (!isOwner(user) && (!reg || !canSeeArea(user, reg.area) || !canOpen(user, rec, ctx))) {
+    if (!isOwner(user) && (!reg || !canReg(user, p.reg, "edit") || !canOpen(user, rec, ctx))) {
       const err = new Error("You don't have access to that register.");
       err.status = 403;
       throw err;
@@ -557,7 +573,7 @@ const routes = {
   "GET docsfor": guarded(async ({ user, q, ctx }) => {
     const reg = ctx.registers[q.reg];
     if (!reg) core.fail("Unknown register.");
-    if (!canSeeArea(user, reg.area)) {
+    if (!canReg(user, reg.name, "view")) {
       const err = new Error("You don't have access to that register.");
       err.status = 403;
       throw err;
@@ -654,6 +670,7 @@ module.exports = {
   checkMagic,
   linksOf,
   canOpen,
+  canEdit,
   MAX_DIRECT,
   TYPES,
 };

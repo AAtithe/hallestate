@@ -224,18 +224,52 @@
     });
   }
 
+  // Which permission group a sidebar key or register stands for. Any one of
+  // the groups listed is enough. "estate" means any estate group; "edit"
+  // means edit on any group (importing writes records). Keys not listed
+  // (a module added later) show to anyone with an estate group; the server
+  // still refuses what they may not see.
+  var KEY_GROUPS = {
+    overview: "estate", calendar: "estate", library: "estate", documents: "estate", docs: "estate",
+    import: "edit",
+    casesboard: ["lettings"], cases: ["lettings"], comms: ["lettings"],
+    properties: ["lettings"], tenancies: ["lettings"], rentreview: ["lettings"], rentReviews: ["lettings"], leases: ["lettings"],
+    rentroll: ["lettings", "finance"],
+    repairsboard: ["maintenance"], repairs: ["maintenance"], inspections: ["maintenance"], maintenance: ["maintenance"],
+    maintenancePlans: ["maintenance"], workOrders: ["maintenance"],
+    gaps: ["compliance"], certificates: ["compliance"], obligations: ["compliance"], insurance: ["compliance"], policies: ["compliance"],
+    land: ["land"], parcels: ["land"], map: ["land", "lettings"],
+    grants: ["grants"], grantincome: ["grants"], grantPayments: ["grants"], evidence: ["grants"],
+    risks: ["governance"], decisions: ["governance"], boardpack: ["governance"],
+    xero: ["finance"], xeroLines: ["finance"], rentReceipts: ["finance"],
+    people: ["people"], tickets: ["people"], teamchart: ["people"],
+  };
+  function canKey(key, level) {
+    if (!A.can) return true;
+    var g = KEY_GROUPS[key] || "estate";
+    if (g === "estate") return A.canAny(A.estateGroups, level);
+    if (g === "edit") return A.canAny(A.estateGroups.concat(A.businessGroups, ["people"]), "edit");
+    return A.canAny(g, level);
+  }
+  UI.keyGroups = KEY_GROUPS;
+  UI.canKey = canKey;
+
   // Sidebar sections for admin.js: [[label, [[href, label, key], ...]], ...].
   UI.sideNav = function () {
     var out = [];
+    function only(links) { return links.filter(function (l) { return canKey(l[2]); }); }
     if (A.canSee("estate")) {
       if (!UI.meta && !metaAsked) {
         metaAsked = true;
         loadMeta().then(function () { if (A.redrawNav) A.redrawNav(); }).catch(function () { /* the static labels stay */ });
       }
-      estateGroups().forEach(function (g) { out.push([g[0] === "Overview" ? "Estate" : g[0], g[1]]); });
+      estateGroups().forEach(function (g) {
+        var links = only(g[1]);
+        if (links.length) out.push([g[0] === "Overview" ? "Estate" : g[0], links]);
+      });
     }
     if (A.canSee("people")) {
-      out.push(["People", [["#/reg/people", "People", "people"], ["#/reg/tickets", "Tickets", "tickets"], ["#/teamchart", "Team chart", "teamchart"]]]);
+      out.push(["People", only([["#/reg/people", "People", "people"], ["#/reg/tickets", "Tickets", "tickets"], ["#/teamchart", "Team chart", "teamchart"]])]);
     }
     return out;
   };
@@ -306,7 +340,7 @@
       filters.forEach(function (fl) { params["f." + fl.key] = fl.el.value; });
       A.api("GET", "list", params).then(function (res) {
         holder.textContent = "";
-        if (!res.records.length) return A.append(holder, h("div", { class: "table-wrap" }, h("p", { class: "empty", text: "Nothing here yet. Add one, or import a spreadsheet." })));
+        if (!res.records.length) return A.append(holder, h("div", { class: "table-wrap" }, h("p", { class: "empty", text: canKey(r.name, "edit") ? "Nothing here yet. Add one, or import a spreadsheet." : "Nothing here yet." })));
         A.append(holder, h("div", { class: "table-wrap" }, h("table", null,
           h("thead", null, h("tr", null, h("th", { text: r.singular }), cols.map(function (c) { return h("th", { class: c.type === "money" ? "num" : null, text: c.label }); }))),
           h("tbody", null, res.records.map(function (rec) {
@@ -323,8 +357,8 @@
     filters.forEach(function (fl) { fl.el.addEventListener("change", load); });
     A.show(
       h("div", { class: "bar" }, h("h1", { text: r.label }), h("div", null,
-        h("a", { class: "button", href: "#/reg/" + r.name + "/new", text: "Add" }), " ",
-        h("a", { class: "button secondary", href: "#/import/" + r.name, text: "Import" }), " ",
+        canKey(r.name, "edit") ? [h("a", { class: "button", href: "#/reg/" + r.name + "/new", text: "Add" }), " ",
+          h("a", { class: "button secondary", href: "#/import/" + r.name, text: "Import" }), " "] : null,
         h("a", { class: "button secondary", href: A.exportUrl("export", { reg: r.name }), text: "Download CSV" }))),
       r.area === "estate" ? tabs(r.name) : peopleTabs(r.name),
       r.help ? h("p", { class: "muted", text: r.help }) : null,

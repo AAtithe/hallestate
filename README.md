@@ -237,6 +237,14 @@ SharePoint for documents: register an app in Entra (App registrations, New), giv
 
 Optional settings: `ESTATE_REPLY_TO` (where tenant replies go), `ESTATE_OFFICE_PHONE` (shown in emails), `ESTATE_LANDLORD_OMBUDSMAN` (named in complaint letters once the private landlord ombudsman exists).
 
+### Team and access
+
+Each person has their own sign-in and a role. Owners see and change everything and manage the team. Members have a permission for each of eleven groups, set to none, view or edit: Halecat bookings, Firewood, Orchards shop, Lettings (properties, tenancies, rent reviews, leases, cases and communications), Maintenance (repairs, inspections, planned maintenance), Compliance (certificates, obligations, insurance), Land, Grants, Finance (rent received, Xero, takings, customers, exports), Governance (risks, decisions, board pack) and People (staff records). The server enforces it on every request; menus show only what the person can use. A document opens only for someone who can view every record it is attached to.
+
+Ready-made roles fill in the grid and can then be adjusted: estate manager, lettings, maintenance, grants officer, woodyard, Halecat, Orchards, accountant (view only), board (view everything except staff records) and HR.
+
+Invite people from the Team screen: they get an email with a link valid for 72 hours, set their own password and then two-step sign-in, which is required for everyone unless the owner turns it off. If email is not set up yet, the Team screen shows the link to pass on privately. The Team screen shows each person's last sign-in and flags anyone who has never signed in or has not signed in for 90 days, so unused accounts can be switched off. Accounts made before this change keep the access they had.
+
 ### Security and backups
 
 - Two-step sign-in: each person can turn it on under their name (Microsoft or Google Authenticator), with eight one-off recovery codes. The owner can require it for everyone on the Team screen, and reset it for someone who loses their phone.

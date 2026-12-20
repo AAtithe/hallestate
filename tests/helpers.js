@@ -40,7 +40,17 @@ function call(handler, { method = "GET", query = {}, body, cookie, headers = {} 
   });
 }
 
+// Two-step sign-in is required for everyone until the owner turns it off (a
+// security setting never saved counts as on). Most tests are not about
+// two-step, so they start as if the owner had turned it off; the two-step
+// tests save the setting themselves, and this never overwrites a saved one.
+async function twoStepOffUnlessSet() {
+  const { store } = require("../api/_lib/store");
+  if (!(await store.getDoc("settings:security"))) await store.setDoc("settings:security", { requireMfa: false });
+}
+
 async function signIn(email = "owner@example.com", password = "owner-password-1") {
+  await twoStepOffUnlessSet();
   const admin = require("../api/admin");
   const res = await call(admin, { method: "POST", query: { r: "login" }, body: { email, password } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
@@ -53,4 +63,4 @@ function estate(r, { method = "GET", query = {}, body, cookie } = {}) {
   return call(handler, { method, query: { r, ...query }, body, cookie });
 }
 
-module.exports = { call, signIn, estate, dataFile: process.env.ESTATE_DATA_FILE };
+module.exports = { call, signIn, twoStepOffUnlessSet, estate, dataFile: process.env.ESTATE_DATA_FILE };

@@ -13,6 +13,7 @@
 const crypto = require("crypto");
 const { store } = require("./store");
 const totp = require("./totp");
+const permissions = require("./permissions");
 
 const COOKIE = "estate_admin";
 const SESSION_HOURS = 12;
@@ -149,8 +150,10 @@ const MFA_FAILS_MAX = 5;
 const MFA_FAILS_WINDOW = 15 * 60 * 1000;
 const TICKET_MINUTES = 5;
 
+// Two-step is required for everyone until the owner says otherwise: a setting
+// that has never been saved counts as on.
 async function securitySettings() {
-  return { requireMfa: false, ...((await store.getDoc("settings:security")) || {}) };
+  return { requireMfa: true, ...((await store.getDoc("settings:security")) || {}) };
 }
 
 async function getMfa(user) {
@@ -233,8 +236,36 @@ async function userFromTicket(ticket) {
   const p = unsign(ticket);
   if (!p || p.t !== "mfa") return null;
   const user = await findUserById(p.sub);
-  if (!user || !user.active || (user.sessionVersion || 0) !== p.v) return null;
+  if (!mayUse(user) || (user.sessionVersion || 0) !== p.v) return null;
   return user;
+}
+
+// Switched-off people, and invited people who have not yet set a password,
+// cannot sign in or hold a session.
+function mayUse(user) {
+  return Boolean(user) && user.active === true && user.status !== "invited" && Boolean(user.passwordHash);
+}
+
+// When someone last signed in. The env owner has no record, so theirs is the
+// store doc "lastsignin:owner".
+async function noteSignIn(user) {
+  const at = new Date().toISOString();
+  try {
+    if (user.fromEnv) await store.setDoc("lastsignin:owner", { at });
+    else {
+      const fresh = await store.get("users", user.id);
+      if (fresh) await store.put("users", { ...fresh, lastSignIn: at });
+    }
+  } catch (err) {
+    console.error("Could not record sign-in", err.message);
+  }
+  return at;
+}
+
+async function lastSignIn(user) {
+  if (!user) return null;
+  if (user.fromEnv) return ((await store.getDoc("lastsignin:owner")) || {}).at || null;
+  return user.lastSignIn || null;
 }
 
 // The signed-in person and whether they still have to set up two-step, or null.
@@ -243,7 +274,7 @@ async function sessionState(req) {
   // Typed tokens (sign-in tickets) are not sessions.
   if (!session || session.t) return null;
   const user = await findUserById(session.sub);
-  if (!user || !user.active || (user.sessionVersion || 0) !== session.v) return null;
+  if (!mayUse(user) || (user.sessionVersion || 0) !== session.v) return null;
   const sec = await securitySettings();
   const setupRequired = sec.requireMfa === true && !mfaOn(await getMfa(user));
   return { user, setupRequired };
@@ -257,14 +288,26 @@ async function currentUser(req) {
   return s && !s.setupRequired ? s.user : null;
 }
 
-function canSee(user, business) {
-  return Boolean(user) && (user.role === "owner" || (user.businesses || []).includes(business));
+// Old area check, kept for any caller not yet moved to permissions.can: each
+// area now means view on one group. Unknown areas are owner only.
+function canSee(user, area) {
+  const group = permissions.AREA_GROUP[area];
+  if (!group) return permissions.isOwner(user);
+  return permissions.can(user, group, "view");
+}
+
+// "manager" is the old name for a member.
+function roleOf(user) {
+  return user && user.role === "owner" ? "owner" : "member";
 }
 
 function publicUser(user) {
   if (!user) return null;
   const { passwordHash, mfa, ...rest } = user;
   if (!user.fromEnv) rest.mfaOn = mfaOn(mfa);
+  rest.role = roleOf(user);
+  // Effective levels, with "none" left out (missing means none).
+  rest.permissions = Object.fromEntries(Object.entries(permissions.effective(user)).filter(([, v]) => v !== "none"));
   return rest;
 }
 
@@ -292,6 +335,10 @@ module.exports = {
   findUserById,
   normaliseEmail,
   canSee,
+  roleOf,
+  mayUse,
+  noteSignIn,
+  lastSignIn,
   publicUser,
   sign,
   unsign,

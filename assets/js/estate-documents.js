@@ -227,8 +227,9 @@
 
   UI.recordPanels.push(function (r, rec) {
     var me = A.me();
-    // The document routes need the estate area.
-    if (r.name === "docs" || !me || (me.role !== "owner" && (me.businesses || []).indexOf("estate") === -1)) return null;
+    // Documents need view on some estate group; the server then checks each
+    // document against every record it is attached to.
+    if (r.name === "docs" || !me || !A.canAny(A.estateGroups)) return null;
     var link = r.name + ":" + rec.id;
     var holder = h("div", null, h("p", { class: "small muted", text: "Loading…" }));
     function load() {
