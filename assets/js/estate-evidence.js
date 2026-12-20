@@ -11,11 +11,11 @@
 
   // Cell colours: green covered, amber at risk, red gap.
   var COLOURS = {
-    covered: { bg: "#d9ecd9", fg: "#1f4d1f", label: "Covered" },
-    "at-risk": { bg: "#f7e4b5", fg: "#5c4300", label: "At risk" },
-    gap: { bg: "#f4c9c4", fg: "#6b1a12", label: "Gap" },
+    covered: { bg: "#EEF2EC", fg: "#4E6B51", label: "Covered" },
+    "at-risk": { bg: "#F6F0E2", fg: "#8A6D35", label: "At risk" },
+    gap: { bg: "#F6EAE6", fg: "#9A4A3E", label: "Gap" },
     waiting: { bg: "", fg: "", label: "None yet" },
-    future: { bg: "", fg: "#999", label: "Not started" },
+    future: { bg: "", fg: "#A8A39B", label: "Not started" },
   };
 
   function grantLink(id, text) {

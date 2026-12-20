@@ -164,7 +164,7 @@
       wrap.style.display = "flex";
       wrap.style.height = "1.1em";
       wrap.style.minWidth = "12em";
-      [["active", "#4a7a4a"], ["pending", "#c9a227"]].forEach(function (part) {
+      [["active", "#4E6B51"], ["pending", "#C9B07A"]].forEach(function (part) {
         if (!y[part[0]]) return;
         var seg = h("div", { title: A.cap(part[0]) + ": " + A.money(y[part[0]]) });
         seg.style.width = (100 * y[part[0]] / max).toFixed(2) + "%";

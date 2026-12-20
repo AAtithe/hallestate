@@ -285,7 +285,7 @@
         preview = h("iframe", { src: downloadUrl(rec.id, true), title: rec.title });
         preview.style.width = "100%";
         preview.style.height = "70vh";
-        preview.style.border = "1px solid #ccc";
+        preview.style.border = "1px solid #E7E3DD";
       } else if (/^image\/(jpeg|png)$/.test(rec.contentType)) {
         preview = h("img", { src: downloadUrl(rec.id, true), alt: rec.title });
         preview.style.maxWidth = "100%";

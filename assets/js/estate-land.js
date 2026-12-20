@@ -274,13 +274,13 @@
     svg.setAttribute("viewBox", [-pad, -pad, w + 2 * pad, hgt + 2 * pad].join(" "));
     svg.setAttribute("role", "img");
     svg.setAttribute("aria-label", "Outline of the parcel boundary");
-    css(svg, { width: "100%", height: "220px", background: "#f4f1ea", border: "1px solid #ddd", borderRadius: "4px" });
+    css(svg, { width: "100%", height: "220px", background: "#FAF9F7", border: "1px solid #E7E3DD", borderRadius: "0" });
     var path = document.createElementNS(SVG, "path");
     path.setAttribute("d", d);
-    path.setAttribute("fill", "#558b2f");
+    path.setAttribute("fill", "#5E7A52");
     path.setAttribute("fill-opacity", "0.35");
     path.setAttribute("fill-rule", "evenodd");
-    path.setAttribute("stroke", "#1b5e20");
+    path.setAttribute("stroke", "#3F5A3A");
     path.setAttribute("stroke-width", "2");
     path.setAttribute("vector-effect", "non-scaling-stroke");
     svg.appendChild(path);

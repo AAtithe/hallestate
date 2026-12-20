@@ -193,9 +193,23 @@
   ];
   var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks" };
 
-  function tabs(current) {
+  // Register tab labels for before /api/estate meta has loaded; meta wins
+  // once it arrives.
+  var STATIC_REGS = {
+    properties: "Properties", tenancies: "Tenancies", repairs: "Repairs", inspections: "Inspections",
+    parcels: "Land parcels", certificates: "Certificates", obligations: "Obligations",
+    grants: "Grants", risks: "Risks", decisions: "Decisions",
+  };
+  var metaAsked = false;
+
+  // The estate's pages grouped the way the sidebar shows them.
+  function estateGroups() {
     var byKey = { overview: ["#/estate", "Overview"], calendar: ["#/calendar", "Calendar"] };
-    (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate" && r.tab !== false) byKey[r.name] = ["#/reg/" + r.name, r.label]; });
+    if (UI.meta) {
+      (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate" && r.tab !== false) byKey[r.name] = ["#/reg/" + r.name, r.label]; });
+    } else {
+      Object.keys(STATIC_REGS).forEach(function (k) { byKey[k] = ["#/reg/" + k, STATIC_REGS[k]]; });
+    }
     // A module page wins over a plain register list with the same key (Risks).
     (UI.extraTabs || []).forEach(function (t) { byKey[t[2]] = [t[0], t[1]]; });
     var used = {};
@@ -204,21 +218,33 @@
     });
     var rest = Object.keys(byKey).filter(function (k) { return !used[k]; });
     if (rest.length) groups.push(["More", rest]);
-    if (current === "reg-risks") current = "risks";
-    return h("div", { class: "tab-groups" }, groups.filter(function (g) { return g[1].length; }).map(function (g) {
-      var row = h("nav", { class: "tabs", "aria-label": g[0] }, h("span", { class: "tabs__label", text: g[0] }), g[1].map(function (k) {
-        return h("a", { href: byKey[k][0], "aria-current": k === current ? "page" : null, text: TAB_LABELS[k] || byKey[k][1] });
-      }));
-      return row;
-    }));
+    return groups.filter(function (g) { return g[1].length; }).map(function (g) {
+      return [g[0], g[1].map(function (k) { return [byKey[k][0], TAB_LABELS[k] || byKey[k][1], k]; })];
+    });
   }
+
+  // Sidebar sections for admin.js: [[label, [[href, label, key], ...]], ...].
+  UI.sideNav = function () {
+    var out = [];
+    if (A.canSee("estate")) {
+      if (!UI.meta && !metaAsked) {
+        metaAsked = true;
+        loadMeta().then(function () { if (A.redrawNav) A.redrawNav(); }).catch(function () { /* the static labels stay */ });
+      }
+      estateGroups().forEach(function (g) { out.push([g[0] === "Overview" ? "Estate" : g[0], g[1]]); });
+    }
+    if (A.canSee("people")) {
+      out.push(["People", [["#/reg/people", "People", "people"], ["#/reg/tickets", "Tickets", "tickets"], ["#/teamchart", "Team chart", "teamchart"]]]);
+    }
+    return out;
+  };
+
+  // The sidebar now carries the estate's sections, so pages no longer show
+  // rows of tabs. Kept so module pages can go on calling them.
+  function tabs() { return null; }
   UI.tabs = tabs;
 
-  function peopleTabs(current) {
-    return h("nav", { class: "tabs" }, [["#/reg/people", "People", "people"], ["#/reg/tickets", "Tickets", "tickets"], ["#/teamchart", "Team chart", "teamchart"]].map(function (t) {
-      return h("a", { href: t[0], "aria-current": t[2] === current ? "page" : null, text: t[1] });
-    }));
-  }
+  function peopleTabs() { return null; }
   UI.extraTabs = [];
 
   function overview() {

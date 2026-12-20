@@ -14,7 +14,9 @@
   var RISK_STATUSES = [["open", "Open"], ["treated", "Treated"], ["accepted", "Accepted"], ["closed", "Closed"]];
   var DECISION_STATUSES = [["agreed", "Agreed"], ["in-progress", "In progress"], ["done", "Done"], ["dropped", "Dropped"]];
   var RATING_LABEL = { critical: "Critical", high: "High", medium: "Medium", low: "Low", unscored: "Not scored" };
-  var RATING_COLOUR = { critical: "#c0392b", high: "#e67e22", medium: "#f1c40f", low: "#7cb342", unscored: "#bbbbbb" };
+  var RATING_COLOUR = { critical: "#A65A4C", high: "#C49272", medium: "#DCC79A", low: "#A9B89C", unscored: "#D8D3CB" };
+  // Quiet tints for the rating pills: [background, text].
+  var RATING_TINT = { critical: ["#F6EAE6", "#9A4A3E"], high: ["#F5EBE3", "#94603F"], medium: ["#F6F0E2", "#8A6D35"], low: ["#EEF2EC", "#4E6B51"], unscored: ["#F1EFEB", "#6E6A64"] };
   var MODULE_NAMES = { properties: "Property and tenancies", compliance: "Compliance", grants: "Grants", people: "People", repairs: "Repairs", evidence: "Grant evidence", insurance: "Insurance", governance: "Governance", xero: "Accounts", map: "Map" };
 
   function ratingOf(score) {
@@ -26,8 +28,8 @@
   }
   function ratingPill(rating) {
     var el = h("span", { class: "pill", text: RATING_LABEL[rating] || rating });
-    el.style.background = RATING_COLOUR[rating] || "";
-    el.style.color = rating === "medium" || rating === "unscored" ? "#222" : "#fff";
+    var tint = RATING_TINT[rating];
+    if (tint) { el.style.background = tint[0]; el.style.color = tint[1]; }
     return el;
   }
   function label(list, v) {
@@ -96,10 +98,10 @@
         var cell = h("button", { type: "button", class: "secondary", title: "Likelihood " + l + ", impact " + i + ", score " + l * i + ": " + n + (n === 1 ? " risk" : " risks"), text: n ? String(n) : "", onclick: (function (ll, ii) { return function () { onPick(ll, ii); }; })(l, i) });
         cell.style.background = RATING_COLOUR[rating];
         cell.style.opacity = n || on ? "1" : "0.45";
-        cell.style.color = rating === "medium" ? "#222" : "#fff";
+        cell.style.color = rating === "critical" || rating === "high" ? "#fff" : "#1E1E1C";
         cell.style.minHeight = "48px";
-        cell.style.fontWeight = "700";
-        cell.style.border = on ? "3px solid #222" : "1px solid rgba(0,0,0,.15)";
+        cell.style.fontWeight = "500";
+        cell.style.border = on ? "2px solid #1E1E1C" : "1px solid rgba(0,0,0,.05)";
         grid.appendChild(cell);
       }
     }

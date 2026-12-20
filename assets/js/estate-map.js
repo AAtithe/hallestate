@@ -133,8 +133,8 @@
   // Layers: what colours a pin
   // ------------------------------------------------------------------------
 
-  var GREEN = "#2e7d32", AMBER = "#d98c00", RED = "#c62828", GREY = "#757575";
-  var KIND_COLOURS = { dwelling: "#1565c0", farm: "#8d5a00", land: "#558b2f", commercial: "#6a1b9a", sporting: "#c2185b", other: "#455a64" };
+  var GREEN = "#4E6B51", AMBER = "#B08A3E", RED = "#9A4A3E", GREY = "#8A857D";
+  var KIND_COLOURS = { dwelling: "#4C5F73", farm: "#8A6D35", land: "#5E7A52", commercial: "#6A4A65", sporting: "#8B4A43", other: "#6E6A64" };
   var KIND_LABELS = { dwelling: "Dwelling", farm: "Farm", land: "Land", commercial: "Commercial", sporting: "Sporting", other: "Other" };
 
   var LAYERS = {
@@ -177,23 +177,23 @@
   // ------------------------------------------------------------------------
 
   var USE_COLOURS = {
-    woodland: "#1b5e20", pasture: "#8bc34a", meadow: "#c0ca33", arable: "#c8a165", "moss-wetland": "#78909c",
-    scrub: "#827717", orchard: "#7b1fa2", "yard-buildings": "#9e9e9e", water: "#1e88e5", track: "#a1887f", other: "#bdbdbd",
+    woodland: "#3F5A3A", pasture: "#93A872", meadow: "#B8B26E", arable: "#C2A57A", "moss-wetland": "#869598",
+    scrub: "#7F7A4E", orchard: "#7A5A75", "yard-buildings": "#A39E95", water: "#5F86A3", track: "#A8968A", other: "#BEB9B0",
   };
   var USE_LABELS = {
     woodland: "Woodland", pasture: "Pasture", meadow: "Meadow", arable: "Arable", "moss-wetland": "Moss and wetland",
     scrub: "Scrub", orchard: "Orchard", "yard-buildings": "Yard and buildings", water: "Water", track: "Track", other: "Other",
   };
   var MGMT_COLOURS = {
-    "high-forest": "#1b5e20", coppice: "#9e9d24", "coppice-with-standards": "#558b2f", "wood-pasture": "#a1887f",
-    "minimum-intervention": "#00695c", plantation: "#283593", other: "#757575",
+    "high-forest": "#3F5A3A", coppice: "#8E8A4A", "coppice-with-standards": "#5F7550", "wood-pasture": "#A8968A",
+    "minimum-intervention": "#4F716A", plantation: "#4D5875", other: "#8A857D",
   };
   var MGMT_LABELS = {
     "high-forest": "High forest", coppice: "Coppice", "coppice-with-standards": "Coppice with standards", "wood-pasture": "Wood pasture",
     "minimum-intervention": "Minimum intervention", plantation: "Plantation", other: "Other",
   };
   // Distinct colours for holdings and grant agreements, in order of size.
-  var PALETTE = ["#1565c0", "#c62828", "#6a1b9a", "#ef6c00", "#00838f", "#ad1457", "#2e7d32", "#5d4037", "#f9a825", "#283593", "#00695c", "#d84315", "#4e342e", "#7cb342", "#0277bd", "#8e24aa"];
+  var PALETTE = ["#4C5F73", "#9A4A3E", "#6A4A65", "#B07A45", "#4F7A7A", "#8B4A63", "#4E6B51", "#6E5A48", "#B39A4E", "#4D5875", "#3F6A62", "#A0603F", "#5A4A3E", "#7F9460", "#5F7E99", "#7A5A85"];
   var OUTLINE = "#616161";
   var HATCH = "url(#estate-map-hatch)";
 
@@ -226,7 +226,7 @@
       label: "Woodland",
       style: function (p) {
         if (p.landUse !== "woodland" && !p.management && !p.compartment) return { fill: null, stroke: "#9e9e9e" };
-        var c = MGMT_COLOURS[p.management] || "#43a047";
+        var c = MGMT_COLOURS[p.management] || "#6F8A62";
         return { fill: c, stroke: c };
       },
       // Compartment numbers, the way the forestry team refer to them.
@@ -267,7 +267,7 @@
 
     this.el = css(h("div", { class: "estate-map", tabindex: "0", role: "application", "aria-label": "Estate map. Arrow keys move, plus and minus zoom." }), {
       position: "relative", overflow: "hidden", height: "70vh", minHeight: "380px", background: "#e9e5dc",
-      border: "1px solid #ccc", borderRadius: "4px", touchAction: "none", userSelect: "none", cursor: "grab", outlineOffset: "2px",
+      border: "1px solid #E7E3DD", borderRadius: "0", touchAction: "none", userSelect: "none", cursor: "grab", outlineOffset: "2px",
     });
     this.tileLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0" });
     this.svg = document.createElementNS(SVG, "svg");
@@ -519,7 +519,7 @@
       if (pts.length >= 2) {
         var shape = document.createElementNS(SVG, self.mode === "draw" ? "polyline" : "polygon");
         shape.setAttribute("points", pts.map(function (q) { return q.x.toFixed(1) + "," + q.y.toFixed(1); }).join(" "));
-        shape.setAttribute("fill", self.mode === "draw" ? "none" : "#ffeb3b");
+        shape.setAttribute("fill", self.mode === "draw" ? "none" : "#D9C98F");
         shape.setAttribute("fill-opacity", "0.3");
         shape.setAttribute("stroke", "#111");
         shape.setAttribute("stroke-width", "2");
@@ -973,7 +973,7 @@
       if (!keys.grants.length) items.unshift(h("span", { class: "muted", text: "No parcels are linked to a grant yet. " }));
     } else if (key === "woodland") {
       Object.keys(MGMT_LABELS).forEach(function (m) { items.push(legendItem(chip(MGMT_COLOURS[m]), MGMT_LABELS[m])); });
-      items.push(legendItem(chip("#43a047"), "Management not recorded"));
+      items.push(legendItem(chip("#6F8A62"), "Management not recorded"));
     }
     return h("div", { class: "small" }, h("b", { text: "Land: " }), items);
   }

@@ -5,22 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>Estate backend | Witherslack Hall Estate</title>
-  <meta name="theme-color" content="#2e3d33">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Inter:wght@400;500;600&display=swap">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Inter:wght@300;400;500;600&display=swap">
   <link rel="stylesheet" href="/assets/css/admin.css">
 </head>
 <body>
   <header class="top">
     <a class="top__home" href="#/">
       <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="22.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="24" cy="24" r="19" fill="none" stroke="currentColor" stroke-width="0.6"/><path d="M11 31 L18 23 L22.5 27 L29.5 16.5 L37 31" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13 34.5 H35" stroke="currentColor" stroke-width="1.2"/></svg>
-      <span>Witherslack Hall Estate<small>Estate backend</small></span>
+      <span class="top__name">Witherslack Hall Estate<small>Estate office</small></span>
     </a>
-    <nav class="top__nav" data-nav hidden></nav>
     <div class="top__user" data-user hidden></div>
   </header>
-  <main id="main" class="main" data-main aria-live="polite">
-    <p class="muted">Loading&hellip;</p>
-  </main>
+  <div class="shell">
+    <nav class="side" data-nav aria-label="Sections" hidden></nav>
+    <main id="main" class="main" data-main aria-live="polite">
+      <p class="muted">Loading&hellip;</p>
+    </main>
+  </div>
   <div class="toast" data-toast role="status" hidden></div>
   <script src="/assets/js/admin.js"></script>
   <script src="/assets/js/estate-ui.js"></script>

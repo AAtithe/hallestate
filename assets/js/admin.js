@@ -177,33 +177,94 @@
   // Frame
   // ------------------------------------------------------------------------
 
+  // The sidebar: sections of links, the current one marked by the longest
+  // href that the location starts with. EstateUI.sideNav adds the estate and
+  // people sections when that script is loaded.
+  function signOut() {
+    return h("button", { type: "button", class: "top__signout", text: "Sign out", onclick: function () {
+      api("POST", "logout").then(function () { me = null; location.hash = "#/"; render(); });
+    } });
+  }
+  function navSections() {
+    var biz = [["#/", "Overview"]];
+    Object.keys(BUSINESS).forEach(function (b) {
+      if (canSee(b)) biz.push(["#/" + BUSINESS[b].path, BUSINESS[b].plural]);
+    });
+    biz.push(["#/customers", "Customers"], ["#/settings", "Settings"], ["#/export", "Exports"]);
+    var sections = [["Businesses", biz]];
+    var more = window.EstateUI && window.EstateUI.sideNav ? window.EstateUI.sideNav() : [];
+    sections = sections.concat(more || []);
+    // Anything a module added with EstateAdmin.nav and no section shows it.
+    var seen = {};
+    sections.forEach(function (sec) { sec[1].forEach(function (l) { seen[l[0]] = true; }); });
+    ext.nav.forEach(function (n) {
+      if ((!n.area || canSee(n.area)) && !seen[n.href]) biz.push([n.href, n.text]);
+    });
+    var admin = [];
+    if (me.role === "owner") admin.push(["#/team", "Team"], ["#/activity", "Activity"], ["#/backups", "Backups"]);
+    admin.push(["#/account", "Account"]);
+    sections.push(["Admin", admin]);
+    return sections;
+  }
+  function activeHref(sections) {
+    var hash = location.hash || "#/";
+    if (hash === "#") hash = "#/";
+    var best = null;
+    sections.forEach(function (sec) {
+      sec[1].forEach(function (l) {
+        // A register reached at #/reg/<key> marks the page that stands for it.
+        var hrefs = [l[0]];
+        if (l[2]) hrefs.push("#/reg/" + l[2]);
+        hrefs.forEach(function (href) {
+          var hit = href === "#/" ? hash === "#/" : hash === href || hash.indexOf(href + "/") === 0;
+          if (hit && (!best || href.length > best.len)) best = { href: l[0], len: href.length, section: sec[0] };
+        });
+      });
+    });
+    return best;
+  }
+  // Keep the current page's link in view when the sidebar scrolls.
+  function showCurrentLink() {
+    var a = nav.querySelector("a[aria-current]");
+    if (!a || !nav.clientHeight) return;
+    if (a.offsetTop < nav.scrollTop || a.offsetTop + a.offsetHeight > nav.scrollTop + nav.clientHeight) {
+      nav.scrollTop = Math.max(0, a.offsetTop - nav.clientHeight / 3);
+    }
+  }
   function drawFrame() {
     nav.textContent = "";
     userBox.textContent = "";
     nav.hidden = userBox.hidden = !me;
+    main.removeAttribute("data-section");
+    document.body.classList.toggle("signed-in", Boolean(me && !me.mfaSetupRequired));
+    document.body.classList.remove("menu-open");
+    document.body.classList.toggle("signed-out", !me);
     if (!me) return;
     if (me.mfaSetupRequired) {
       nav.hidden = true;
-      append(userBox, h("button", { type: "button", text: "Sign out", onclick: function () {
-        api("POST", "logout").then(function () { me = null; location.hash = "#/"; render(); });
-      } }));
+      append(userBox, signOut());
       return;
     }
-    var links = [["#/", "Overview"]];
-    Object.keys(BUSINESS).forEach(function (b) {
-      if (canSee(b)) links.push(["#/" + BUSINESS[b].path, BUSINESS[b].plural]);
+    var sections = navSections();
+    var active = activeHref(sections);
+    sections.forEach(function (sec) {
+      if (!sec[1].length) return;
+      append(nav, h("div", { class: "side__section" },
+        h("p", { class: "side__heading", text: sec[0] }),
+        h("ul", null, sec[1].map(function (l) {
+          return h("li", null, h("a", { href: l[0], "aria-current": active && active.href === l[0] ? "page" : null, text: l[1] }));
+        }))));
     });
-    ext.nav.forEach(function (n) { if (!n.area || canSee(n.area)) links.push([n.href, n.text]); });
-    links.push(["#/customers", "Customers"], ["#/settings", "Settings"], ["#/export", "Exports"]);
-    if (me.role === "owner") links.push(["#/team", "Team"], ["#/activity", "Activity"], ["#/backups", "Backups"]);
-    var current = location.hash.split("/").slice(0, 2).join("/") || "#/";
-    links.forEach(function (l) {
-      append(nav, h("a", { href: l[0], "aria-current": l[0] === current || (current === "#" && l[0] === "#/") ? "page" : null, text: l[1] }));
-    });
-    append(userBox, h("a", { href: "#/account", text: me.name || me.email }));
-    append(userBox, h("button", { type: "button", text: "Sign out", onclick: function () {
-      api("POST", "logout").then(function () { me = null; location.hash = "#/"; render(); });
-    } }));
+    if (active) main.setAttribute("data-section", active.section);
+    showCurrentLink();
+    append(userBox, [
+      h("button", { type: "button", class: "top__menu", "aria-expanded": "false", text: "Menu", onclick: function (e) {
+        var open = document.body.classList.toggle("menu-open");
+        e.currentTarget.setAttribute("aria-expanded", open ? "true" : "false");
+        showCurrentLink();
+      } }),
+      h("a", { class: "top__name-link", href: "#/account", text: me.name || me.email }),
+      signOut()]);
   }
 
   function render() {
@@ -230,8 +291,19 @@
     show(h("h1", { text: "Not found" }), h("p", null, h("a", { href: "#/", text: "Back to the overview" })));
   }
 
+  // Signed-out screens: the estate's mark and name over a quiet panel.
+  function loginBox() {
+    var panel = h("div", { class: "login__panel panel" });
+    for (var i = 0; i < arguments.length; i++) append(panel, arguments[i]);
+    var mark = document.querySelector(".top__home svg");
+    return h("div", { class: "login" },
+      h("div", { class: "login__brand" }, mark ? mark.cloneNode(true) : null,
+        h("p", { class: "login__name", text: "Witherslack Hall Estate" }), h("p", { class: "login__sub", text: "Estate office" })),
+      panel);
+  }
+
   function showSetup() {
-    show(h("div", { class: "login panel" },
+    show(loginBox(
       h("h1", { text: "Not connected yet" }),
       h("p", { text: "The estate backend needs its database and sign-in settings in Vercel before anyone can use it." }),
       h("ul", null,
@@ -255,7 +327,7 @@
       });
     });
     var forgot = h("p", { class: "small" }, h("a", { href: "#/", text: "Forgotten password?", onclick: function (e) { e.preventDefault(); showForgot(); } }));
-    show(h("div", { class: "login panel" }, h("h1", { text: "Sign in" }),
+    show(loginBox( h("h1", { text: "Sign in" }),
       ready.signIn ? [form, forgot] : h("p", { text: "Sign-in is not set up yet: ESTATE_SESSION_SECRET is missing in Vercel." })));
     if (ready.signIn) form.elements.email.focus();
   }
@@ -273,7 +345,7 @@
         render();
       });
     });
-    show(h("div", { class: "login panel" }, h("h1", { text: "Two-step sign-in" }), form,
+    show(loginBox( h("h1", { text: "Two-step sign-in" }), form,
       h("p", { class: "small" }, h("a", { href: "#/", text: "Start again", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
     form.elements.code.focus();
   }
@@ -285,11 +357,11 @@
       h("button", { type: "submit", text: "Email me a link" }), err);
     submitter(form, err, function () {
       return api("POST", "resetrequest", null, { email: form.elements.email.value }).then(function (b) {
-        show(h("div", { class: "login panel" }, h("h1", { text: "Check your email" }), h("p", { text: b.message }),
+        show(loginBox( h("h1", { text: "Check your email" }), h("p", { text: b.message }),
           h("p", { class: "small" }, h("a", { href: "#/", text: "Back to sign in", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
       });
     });
-    show(h("div", { class: "login panel" }, h("h1", { text: "Forgotten password" }),
+    show(loginBox( h("h1", { text: "Forgotten password" }),
       h("p", { class: "muted", text: "We will email you a link to set a new one. It works once, for 30 minutes." }), form,
       h("p", { class: "small" }, h("a", { href: "#/", text: "Back to sign in", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
     form.elements.email.focus();
@@ -311,7 +383,7 @@
         render();
       });
     });
-    show(h("div", { class: "login panel" }, h("h1", { text: "Set a new password" }), form));
+    show(loginBox( h("h1", { text: "Set a new password" }), form));
   }
 
   // ------------------------------------------------------------------------
@@ -1136,6 +1208,8 @@
     page: function (name, fn) { ext.pages[name] = fn; },
     nav: function (href, text, area) { ext.nav.push({ href: href, text: text, area: area }); },
     render: function () { render(); },
+    // Redraws the header and sidebar only, such as once estate meta arrives.
+    redrawNav: function () { if (me) drawFrame(); },
   };
 
   function estateApi(method, route, params, payload) {
