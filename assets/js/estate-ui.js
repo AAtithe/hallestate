@@ -60,7 +60,7 @@
   UI.format = format;
 
   function pill(urgency) {
-    var cls = { overdue: "declined owed", due: "requested", upcoming: "confirmed", undated: "" }[urgency] || "";
+    var cls = { overdue: "overdue", due: "requested", upcoming: "confirmed", undated: "" }[urgency] || "";
     return h("span", { class: "pill " + cls, text: URGENCY[urgency] || urgency });
   }
   UI.pill = pill;
@@ -181,13 +181,19 @@
 
   function tabs(current) {
     var items = [["#/estate", "Overview", "overview"], ["#/calendar", "Calendar", "calendar"]];
-    (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate") items.push(["#/reg/" + r.name, r.label, r.name]); });
+    (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate" && r.tab !== false) items.push(["#/reg/" + r.name, r.label, r.name]); });
     if (UI.extraTabs) UI.extraTabs.forEach(function (t) { items.push(t); });
     return h("nav", { class: "tabs" }, items.map(function (t) {
       return h("a", { href: t[0], "aria-current": t[2] === current ? "page" : null, text: t[1] });
     }));
   }
   UI.tabs = tabs;
+
+  function peopleTabs(current) {
+    return h("nav", { class: "tabs" }, [["#/reg/people", "People", "people"], ["#/reg/tickets", "Tickets", "tickets"], ["#/teamchart", "Team chart", "teamchart"]].map(function (t) {
+      return h("a", { href: t[0], "aria-current": t[2] === current ? "page" : null, text: t[1] });
+    }));
+  }
   UI.extraTabs = [];
 
   function overview() {
@@ -268,7 +274,7 @@
         h("a", { class: "button", href: "#/reg/" + r.name + "/new", text: "Add" }), " ",
         h("a", { class: "button secondary", href: "#/import/" + r.name, text: "Import" }), " ",
         h("a", { class: "button secondary", href: A.exportUrl("export", { reg: r.name }), text: "Download CSV" }))),
-      r.area === "estate" ? tabs(r.name) : null,
+      r.area === "estate" ? tabs(r.name) : peopleTabs(r.name),
       r.help ? h("p", { class: "muted", text: r.help }) : null,
       h("div", { class: "row" }, A.field("Search", search), filters.map(function (fl) {
         var def = UI.listFilters[r.name].filter(function (x) { return x.key === fl.key; })[0];

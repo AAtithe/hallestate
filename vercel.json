@@ -1,6 +1,12 @@
 {
   "cleanUrls": true,
   "trailingSlash": true,
+  "crons": [
+    {
+      "path": "/api/estate/?r=digest",
+      "schedule": "0 7 * * 1"
+    }
+  ],
   "headers": [
     {
       "source": "/admin/:path*",

@@ -194,7 +194,9 @@ def vercel_config():
             {"key": "Content-Security-Policy", "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"},
         ],
     }]
-    return {"cleanUrls": True, "trailingSlash": True, "headers": headers, "redirects": redirects, "rewrites": rewrites}
+    # Monday 07:00 UTC: the estate compliance digest (needs CRON_SECRET and ESTATE_DIGEST_TO).
+    crons = [{"path": "/api/estate/?r=digest", "schedule": "0 7 * * 1"}]
+    return {"cleanUrls": True, "trailingSlash": True, "crons": crons, "headers": headers, "redirects": redirects, "rewrites": rewrites}
 
 
 def main():

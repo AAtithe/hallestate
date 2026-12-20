@@ -177,7 +177,50 @@ The Resend and Stripe variables above are still needed for emails and card payme
 
 ### Locally
 
-`npm run dev` uses a file database at `.data/estate.json` (ignored by git). Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in and the admin API.
+`npm run dev` uses a file database at `.data/estate.json` (ignored by git). Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in, the admin API and every estate register.
+
+## Estate registers (/admin/#/estate)
+
+The estate itself, alongside the three trading businesses: property, tenancies and rent, compliance, grants, and people. Same sign-in, same database. Give someone the "Estate registers" area on the Team screen for property, compliance and grants, and the "People register" area for staff records. Owners see everything.
+
+| Register | What it holds | What it works out |
+|---|---|---|
+| Properties | Every dwelling, farm, field, unit and sporting right, with title number, value and valuation source | Occupied or vacant, current tenant, rent a year, rent lost on vacant dwellings |
+| Tenancies | Tenant, type (AST, regulated, service, 1954 Act in or out, FBT, 1986 Act, licence, long lease), rent, dates, deposit, staff housing | Arrears from the date receipts are recorded, next rent due, review and break dates, FBT notice deadline, legal warnings by tenancy type (Renters' Rights Act 2025, Rent Act, 1954 Act security of tenure) |
+| Rent received | Each payment against a tenancy | Feeds arrears and the rent roll |
+| Certificates | Gas, EICR, EPC, deposit protection, alarms, legionella, right to rent, fire risk, PAT, asbestos, oil tank | Expiry from the legal interval when only the issue date is known, with the regulation quoted |
+| Obligations | Every other dated duty: HMRC conditional exemption report, insurance renewal, loan, legal cases, planning deadlines | Repeating items roll forward when marked done |
+| Grants | Countryside Stewardship, HLS, SFI, RHI, FiPL, apprenticeships: agreement number, dates, payments, commitments, capital works | Payment gaps between an agreement and its successor, expected against received, income by year for ten years |
+| People and tickets | Role, business, employment type, contract held, right-to-work check, chainsaw, PA1/PA6, first aid and other tickets | Missing contracts and right-to-work checks, tickets expiring |
+
+Screens: Overview (one card per register and the next three months), Calendar (every dated obligation from every register, overdue first), Gaps (each let property with the certificates missing or expired), Rent roll, Grant income, Team chart, and Import.
+
+Rules that matter:
+
+- Arrears are only worked out from a tenancy's "Receipts recorded from" date. Before that the register has no evidence either way and says nothing, so it never reports rent as unpaid just because older receipts were never entered.
+- Records loaded from old documents carry "To confirm" until someone checks them.
+- Payroll stays in the payroll software. The people register holds no addresses, NI numbers, pay or health data.
+- Archive rather than delete, so the history stays complete. Only the owner can delete.
+
+### Loading the estate's data
+
+Import screen: choose a register, download its template or paste a spreadsheet saved as CSV, press Check to see every error without saving, then Import. Nothing is saved if any row has an error. Column headings can be the field names or the labels; money can be "£6,480.00"; dates can be 15/11/2019; a tenancy's property can be the property's name.
+
+Import in this order: properties, tenancies, certificates, grants, obligations, people, tickets. Tenant and staff data is personal data: load it through the Import screen, never commit it to this repository.
+
+### Weekly compliance email
+
+Every Monday at 07:00 Vercel calls the digest (see `crons` in vercel.json): overdue and due items and the number of compliance gaps. Set in Vercel:
+
+| Variable | What it is |
+|---|---|
+| `CRON_SECRET` | Any long random string. Vercel sends it with the scheduled call; nothing else can trigger the email. |
+| `ESTATE_DIGEST_TO` | Who receives it, comma separated, for example the estate office and the owner. |
+| `ESTATE_FROM_EMAIL` | Optional sender, for example `Witherslack Hall Estate <office@witherslackestate.co.uk>`. |
+
+### For developers
+
+Each register is declared once as a list of fields in `api/_lib/estate/<module>.js`; `api/_lib/estate/core.js` turns that into checked records with notes and history, and `assets/js/estate-ui.js` draws the lists and forms from the same declaration. A module adds only its own rules (`derive`, `obligations`, `summary`, `routes`) and screens (`assets/js/estate-<module>.js`). The module contract is at the top of core.js. Field keys `id`, `notes`, `history`, `archived`, `createdAt` and `updatedAt` are reserved.
 
 ## Before launch
 

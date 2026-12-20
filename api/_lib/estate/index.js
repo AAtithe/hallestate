@@ -4,12 +4,18 @@
 const { store } = require("../store");
 const { today } = require("../../../assets/js/stays");
 
+const RESERVED = ["id", "reg", "notes", "history", "archived", "createdAt", "updatedAt"];
+
 const MODULES = ["properties", "compliance", "grants", "people"].map((name) => ({ name, ...require(`./${name}`) }));
 
 const REGISTERS = {};
 for (const mod of MODULES) {
   for (const reg of mod.registers || []) {
     if (REGISTERS[reg.name]) throw new Error(`Register ${reg.name} is declared twice`);
+    // These names belong to every record; a field with one of them would overwrite it.
+    for (const f of reg.fields) {
+      if (RESERVED.includes(f.key)) throw new Error(`${reg.name}.${f.key}: "${f.key}" is reserved, choose another key`);
+    }
     REGISTERS[reg.name] = { ...reg, area: reg.area || mod.area, module: mod.name };
   }
 }

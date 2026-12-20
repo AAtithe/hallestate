@@ -229,6 +229,7 @@ function describe(reg) {
     area: reg.area,
     columns: reg.columns,
     help: reg.help,
+    tab: reg.tab !== false,
     fields: reg.fields.map((f) => ({ ...f, options: f.options })),
   };
 }
