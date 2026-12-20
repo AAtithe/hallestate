@@ -3,8 +3,14 @@
 // checked again against the live diary, then Elaine gets an email she can reply
 // to directly, and the guest gets an acknowledgement. Nothing is confirmed or
 // charged here: Elaine confirms every booking herself.
+//
+// With the estate database connected the request is also saved, so it shows
+// in the backend at /admin/ even if the email fails.
 
-const config = require("../halecat/booking.json");
+const settings = require("./_lib/settings");
+const { store, isStoreConfigured } = require("./_lib/store");
+const Records = require("./_lib/records");
+const { confirmedRanges } = require("./_lib/halecat");
 const stays = require("../assets/js/stays");
 const { fetchBooked, feedUrls } = require("./_lib/ical");
 const { sendEmail, isEmailConfigured, isValidEmail } = require("./_lib/email");
@@ -56,6 +62,7 @@ module.exports = async (req, res) => {
     return res.status(429).json({ error: `That's a few requests in a row. Please ring Elaine on ${PHONE}.` });
   }
 
+  const config = await settings.load("halecat");
   const stayId = str(body.stay, 20);
   const arrival = str(body.arrival, 10);
   const name = str(body.name, MAX_FIELD);
@@ -71,7 +78,7 @@ module.exports = async (req, res) => {
   if (dogs === null) return res.status(400).json({ error: `We can welcome up to ${config.maxDogs} dogs.` });
 
   // Check the dates against the diary as it is now, not as the page saw it.
-  let booked = config.blocked || [];
+  let booked = (config.blocked || []).concat((await confirmedRanges(stays.today())) || []);
   let checked = false;
   const urls = feedUrls();
   if (urls.length) {
@@ -90,7 +97,8 @@ module.exports = async (req, res) => {
     return res.status(400).json({ error: "Those dates aren't available to book online. Please choose another." });
   }
 
-  if (!isEmailConfigured() || !TO) {
+  const emailReady = isEmailConfigured() && Boolean(TO);
+  if (!emailReady && !isStoreConfigured()) {
     console.error("Booking request dropped: RESEND_API_KEY or HALECAT_BOOKINGS_TO is not set");
     return res.status(503).json({ error: `Online booking requests aren't switched on yet. Please ring Elaine on ${PHONE}.` });
   }
@@ -99,8 +107,26 @@ module.exports = async (req, res) => {
   const leaving = stays.departure(config, stayId, arrival);
   const when = `${longDate(arrival)} to ${longDate(leaving)}`;
 
+  let saved = null;
+  if (isStoreConfigured()) {
+    try {
+      saved = Records.create(
+        "booking",
+        { customer: { name, email, phone }, details: { stay: stayId, arrival, guests, dogs, message, diaryChecked: checked } },
+        config,
+        { source: "website" }
+      );
+      await store.put("bookings", saved);
+    } catch (err) {
+      console.error("Booking request not saved", err);
+      saved = null;
+      if (!emailReady) return res.status(502).json({ error: `We couldn't send that just now. Please ring Elaine on ${PHONE}.` });
+    }
+  }
+  if (!emailReady) return res.status(200).json({ ok: true, ref: saved.id });
+
   const lines = [
-    "New booking request from the website.",
+    saved ? `New booking request from the website, reference ${saved.id}.` : "New booking request from the website.",
     "",
     `Stay: ${type.label} (${type.nights} nights)`,
     `Arriving: ${longDate(arrival)}`,
@@ -129,6 +155,8 @@ module.exports = async (req, res) => {
     });
   } catch (err) {
     console.error("Booking request email failed", err);
+    // Saved in the backend, so Elaine still sees it there.
+    if (saved) return res.status(200).json({ ok: true, ref: saved.id });
     return res.status(502).json({ error: `We couldn't send that just now. Please ring Elaine on ${PHONE}.` });
   }
 
@@ -155,5 +183,5 @@ module.exports = async (req, res) => {
     }),
   ]);
 
-  return res.status(200).json({ ok: true });
+  return res.status(200).json({ ok: true, ref: saved ? saved.id : undefined });
 };

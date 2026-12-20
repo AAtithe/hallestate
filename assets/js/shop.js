@@ -26,7 +26,9 @@
     setTimeout(function () { thanks.focus(); }, 50);
   }
 
-  fetch("shop.json")
+  // Live prices and rules from the estate backend, or the file if the API is not there.
+  fetch("/api/settings/?site=orchards")
+    .then(function (r) { return r.ok ? r : fetch("shop.json"); }, function () { return fetch("shop.json"); })
     .then(function (r) {
       if (!r.ok) throw new Error("No shop config");
       return r.json();

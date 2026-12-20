@@ -5,7 +5,8 @@
 //   node scripts/dev.js            then open http://localhost:8000/halecat/
 //
 // Set HALECAT_ICAL_URLS, RESEND_API_KEY and HALECAT_BOOKINGS_TO in the shell
-// to test against a real diary and inbox.
+// to test against a real diary and inbox. The estate backend is at /admin/ and
+// keeps its data in .data/estate.json (see README, "Estate backend").
 
 const http = require("http");
 const fs = require("fs");

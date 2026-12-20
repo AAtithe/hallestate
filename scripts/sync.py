@@ -171,6 +171,9 @@ def vercel_config():
                 "permanent": True,
             })
         rewrites.append({"source": "/assets/:path*", "has": host_match, "destination": "/assets/:path*"})
+        if key == "estate":
+            # The estate backend lives on the estate domain only.
+            rewrites.append({"source": "/admin/:path*", "has": host_match, "destination": "/admin/:path*"})
         rewrites.append({"source": "/api/:path*", "has": host_match, "destination": "/api/:path*"})
         rewrites.append({"source": "/:path*", "has": host_match, "destination": f"/{key}/:path*"})
     # Previews and any unmatched host land on the estate home.
@@ -181,7 +184,17 @@ def vercel_config():
         "destination": "/estate/",
         "permanent": False,
     })
-    return {"cleanUrls": True, "trailingSlash": True, "redirects": redirects, "rewrites": rewrites}
+    headers = [{
+        "source": "/admin/:path*",
+        "headers": [
+            {"key": "X-Robots-Tag", "value": "noindex, nofollow"},
+            {"key": "X-Frame-Options", "value": "DENY"},
+            {"key": "Referrer-Policy", "value": "same-origin"},
+            {"key": "Cache-Control", "value": "no-store"},
+            {"key": "Content-Security-Policy", "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"},
+        ],
+    }]
+    return {"cleanUrls": True, "trailingSlash": True, "headers": headers, "redirects": redirects, "rewrites": rewrites}
 
 
 def main():

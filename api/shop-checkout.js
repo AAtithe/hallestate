@@ -1,8 +1,8 @@
 // POST /api/shop-checkout
 // Turns the basket into a Stripe Checkout page. The basket is priced again here
-// from orchards/shop.json, never from what the browser says it costs.
+// from the live shop settings, never from what the browser says it costs.
 
-const config = require("../orchards/shop.json");
+const settings = require("./_lib/settings");
 const Shop = require("../assets/js/shop-rules");
 const { isStripeConfigured, createCheckoutSession } = require("./_lib/stripe");
 const { tooMany } = require("./_lib/limit");
@@ -43,6 +43,7 @@ module.exports = async (req, res) => {
     return res.status(429).json({ error: `That's a few tries in a row. Please email ${EMAIL}.` });
   }
 
+  const config = await settings.load("orchards");
   const items = {};
   if (body.items && typeof body.items === "object") {
     for (const [id, qty] of Object.entries(body.items).slice(0, 20)) items[str(id, 40)] = Number.parseInt(qty, 10) || 0;
@@ -83,6 +84,8 @@ module.exports = async (req, res) => {
       summary: Shop.summary(q).slice(0, 500),
       gift_message: gift || undefined,
       age_confirmed: q.hasAlcohol ? "yes" : undefined,
+      // The basket as ids and quantities, so the backend can file the order.
+      basket: q.lines.map((l) => `${l.product.id}:${l.qty}:${l.unit}`).join(",").slice(0, 500),
     },
     payment_intent_data: { description: `Witherslack Orchards: ${Shop.summary(q)}`.slice(0, 1000) },
   };

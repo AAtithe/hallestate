@@ -1,6 +1,6 @@
 # Witherslack Hall Estate websites
 
-One codebase, one design system, four sites:
+One codebase, one design system, four sites and the estate backend that runs them:
 
 | Folder        | Site                     | Domain                         | Accent            |
 |---------------|--------------------------|--------------------------------|-------------------|
@@ -130,6 +130,54 @@ Settings in Vercel:
 Test with Stripe's test key and card 4242 4242 4242 4242 (any future date, any CVC) before switching to the live key.
 
 Selling alcohol online needs a premises licence covering off-sales for the address the orders are sold from, with a named designated premises supervisor. Check the licence covers internet and mail order sales, and that your courier accepts alcohol with age-verified delivery.
+
+## Estate backend (/admin/)
+
+One place to run all three businesses: witherslackestate.co.uk/admin/. Each person signs in with their own account and sees only the businesses they run.
+
+What it does:
+
+- Overview: Halecat requests to answer, arrivals in the next 30 days and whether the house is occupied; firewood orders to call back and deliveries booked in; Orchards orders to pack; money owed by business; takings for the last twelve months.
+- Bookings, firewood orders and shop orders: every website request and paid order lands here automatically. Phone bookings and orders taken at the yard are added by hand. Each record has a status, an agreed amount, payments received (date, method, reference), notes and a full history of who changed what.
+- Halecat clash check: confirming a booking whose dates overlap another confirmed booking is refused unless "confirm anyway" is ticked. Confirmed bookings close their dates on the public calendar automatically.
+- Customer emails: tick "Email the customer" when confirming or declining a booking, booking in a firewood delivery, or packing or sending a shop order. Each business emails from its own address.
+- Settings: prices, sold out, delivery charges, free delivery villages, Christmas dates, Halecat booking rules, usual stay prices and closed dates. Changes show on the websites within about a minute, with no developer or redeploy. The JSON files remain the defaults; "Go back to the defaults" clears the changes.
+- Customers: everyone who has booked or ordered, matched on email, with what they have paid.
+- Exports: the cash book (every payment by date received) and the records list (amount, paid, balance) as CSV, defaulting to the current UK tax year.
+- Team (owner only): add people, choose which businesses they see, reset passwords, switch accounts off. Activity (owner only): who did what, newest first.
+
+Money is held in pence. Takings are reported by the date money was received, not the date of the booking, so they reconcile to the bank and Stripe payouts. Balance = agreed amount less payments.
+
+Resilience: with the database connected, a website booking request or firewood order is saved before the email is sent. If the email fails, the request is still in the backend, so nothing is lost. Paid Stripe orders are filed once per Stripe session, however many times Stripe repeats the event. Without the database the websites work exactly as before, by email.
+
+### Setting it up
+
+1. In Vercel: Storage, Create, Upstash for Redis (from the Marketplace, free tier is enough), connect it to this project. That sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`. Choose the London (eu-west-2) or Ireland region.
+2. On any computer with Node: `npm run hash-password`. Type the owner password when asked. It prints two lines.
+3. In Vercel, Project, Settings, Environment Variables, add:
+
+| Variable | What it is |
+|---|---|
+| `ESTATE_OWNER_EMAIL` | The owner's sign-in email. This account always works, even with an empty database. |
+| `ESTATE_OWNER_NAME` | Optional. Shown in the backend. |
+| `ESTATE_OWNER_PASSWORD_HASH` | The first line from `npm run hash-password`. The password itself is never stored. |
+| `ESTATE_SESSION_SECRET` | The second line. Changing it signs everyone out. |
+
+4. Redeploy, open witherslackestate.co.uk/admin/, sign in, and add the team under Team (for example Elaine with Halecat only, the woodyard with Woodlands only).
+
+The Resend and Stripe variables above are still needed for emails and card payments.
+
+### Security
+
+- Passwords are stored as scrypt hashes. Sessions are signed cookies (HttpOnly, Secure, SameSite=Strict) lasting 12 hours. Changing someone's access or password, or switching them off, signs them out at once.
+- Every change needs a header other websites cannot send, so a link or form elsewhere cannot act on the backend.
+- Sign-in is limited to 8 tries per 15 minutes per address. Add the Vercel Firewall rate limit on `/api/` as well.
+- `/admin/` is excluded from search engines and cannot be framed by another site.
+- Customer personal data now sits in the database as well as the inboxes. List it in the estate's privacy notice and record of processing. The owner can delete a record (Delete record) to meet a data deletion request; cancel rather than delete for ordinary changes, so the history and cash book stay complete.
+
+### Locally
+
+`npm run dev` uses a file database at `.data/estate.json` (ignored by git). Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in and the admin API.
 
 ## Before launch
 
