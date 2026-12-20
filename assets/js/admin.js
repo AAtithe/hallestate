@@ -137,7 +137,7 @@
     }
     return fetch((base || "/api/admin/") + "?" + qs, opts).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
-        if (r.status === 401 && route !== "login") {
+        if (r.status === 401 && ["login", "mfa", "resetpassword", "resetrequest"].indexOf(route) === -1) {
           me = null;
           render();
         }
@@ -179,13 +179,20 @@
     userBox.textContent = "";
     nav.hidden = userBox.hidden = !me;
     if (!me) return;
+    if (me.mfaSetupRequired) {
+      nav.hidden = true;
+      append(userBox, h("button", { type: "button", text: "Sign out", onclick: function () {
+        api("POST", "logout").then(function () { me = null; location.hash = "#/"; render(); });
+      } }));
+      return;
+    }
     var links = [["#/", "Overview"]];
     Object.keys(BUSINESS).forEach(function (b) {
       if (canSee(b)) links.push(["#/" + BUSINESS[b].path, BUSINESS[b].plural]);
     });
     ext.nav.forEach(function (n) { if (!n.area || canSee(n.area)) links.push([n.href, n.text]); });
     links.push(["#/customers", "Customers"], ["#/settings", "Settings"], ["#/export", "Exports"]);
-    if (me.role === "owner") links.push(["#/team", "Team"], ["#/activity", "Activity"]);
+    if (me.role === "owner") links.push(["#/team", "Team"], ["#/activity", "Activity"], ["#/backups", "Backups"]);
     var current = location.hash.split("/").slice(0, 2).join("/") || "#/";
     links.forEach(function (l) {
       append(nav, h("a", { href: l[0], "aria-current": l[0] === current || (current === "#" && l[0] === "#/") ? "page" : null, text: l[1] }));
@@ -199,9 +206,11 @@
   function render() {
     drawFrame();
     if (!ready.database) return showSetup();
-    if (!me) return showLogin();
     var parts = location.hash.replace(/^#\/?/, "").split("/");
     var page = parts[0] || "";
+    if (page === "reset" && parts[1]) return showReset(parts[1]);
+    if (!me) return showLogin();
+    if (me.mfaSetupRequired) return mfaSetupPage(true);
     if (page === "") return overview();
     if (ext.pages[page]) return ext.pages[page](parts.slice(1));
     if (page === "customers") return customersPage();
@@ -210,6 +219,7 @@
     if (page === "team") return teamPage();
     if (page === "activity") return activityPage();
     if (page === "account") return accountPage();
+    if (page === "backups") return backupsPage();
     var kind = Object.keys(KIND).filter(function (k) { return KIND[k].path === page; })[0];
     if (kind && parts[1] === "new") return newRecord(kind);
     if (kind && parts[1]) return recordPage(kind, decodeURIComponent(parts[1]));
@@ -236,13 +246,69 @@
       h("button", { type: "submit", text: "Sign in" }), err);
     submitter(form, err, function () {
       return api("POST", "login", null, { email: form.elements.email.value, password: form.elements.password.value }).then(function (b) {
+        if (b.mfa) return showCode(b.ticket);
         me = b.user;
         render();
       });
     });
+    var forgot = h("p", { class: "small" }, h("a", { href: "#/", text: "Forgotten password?", onclick: function (e) { e.preventDefault(); showForgot(); } }));
     show(h("div", { class: "login panel" }, h("h1", { text: "Sign in" }),
-      ready.signIn ? form : h("p", { text: "Sign-in is not set up yet: ESTATE_SESSION_SECRET is missing in Vercel." })));
+      ready.signIn ? [form, forgot] : h("p", { text: "Sign-in is not set up yet: ESTATE_SESSION_SECRET is missing in Vercel." })));
     if (ready.signIn) form.elements.email.focus();
+  }
+
+  // Second step: the six-digit code from the app, or a recovery code.
+  function showCode(ticket) {
+    var err = errorLine();
+    var form = h("form", null,
+      field("Code from your authenticator app", h("input", { name: "code", inputmode: "numeric", autocomplete: "one-time-code", required: true, maxlength: 20 })),
+      h("p", { class: "small muted", text: "Lost your phone? Type one of your recovery codes instead. Each works once." }),
+      h("button", { type: "submit", text: "Sign in" }), err);
+    submitter(form, err, function () {
+      return api("POST", "mfa", null, { ticket: ticket, code: form.elements.code.value }).then(function (b) {
+        me = b.user;
+        render();
+      });
+    });
+    show(h("div", { class: "login panel" }, h("h1", { text: "Two-step sign-in" }), form,
+      h("p", { class: "small" }, h("a", { href: "#/", text: "Start again", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
+    form.elements.code.focus();
+  }
+
+  function showForgot() {
+    var err = errorLine();
+    var form = h("form", null,
+      field("Your email", h("input", { type: "email", name: "email", autocomplete: "username", required: true })),
+      h("button", { type: "submit", text: "Email me a link" }), err);
+    submitter(form, err, function () {
+      return api("POST", "resetrequest", null, { email: form.elements.email.value }).then(function (b) {
+        show(h("div", { class: "login panel" }, h("h1", { text: "Check your email" }), h("p", { text: b.message }),
+          h("p", { class: "small" }, h("a", { href: "#/", text: "Back to sign in", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
+      });
+    });
+    show(h("div", { class: "login panel" }, h("h1", { text: "Forgotten password" }),
+      h("p", { class: "muted", text: "We will email you a link to set a new one. It works once, for 30 minutes." }), form,
+      h("p", { class: "small" }, h("a", { href: "#/", text: "Back to sign in", onclick: function (e) { e.preventDefault(); showLogin(); } }))));
+    form.elements.email.focus();
+  }
+
+  function showReset(token) {
+    var err = errorLine();
+    var form = h("form", null,
+      field("New password (10 or more characters)", h("input", { type: "password", name: "password", autocomplete: "new-password", required: true, minlength: 10 })), h("br"),
+      field("The same again", h("input", { type: "password", name: "again", autocomplete: "new-password", required: true, minlength: 10 })), h("br"),
+      h("button", { type: "submit", text: "Set password" }), err);
+    submitter(form, err, function () {
+      if (form.elements.password.value !== form.elements.again.value) throw new Error("The two passwords are not the same.");
+      return api("POST", "resetpassword", null, { token: decodeURIComponent(token), password: form.elements.password.value }).then(function () {
+        me = null;
+        // Takes the token out of the address bar and history.
+        history.replaceState(null, "", location.pathname + "#/");
+        toast("Password set. Please sign in.");
+        render();
+      });
+    });
+    show(h("div", { class: "login panel" }, h("h1", { text: "Set a new password" }), form));
   }
 
   // ------------------------------------------------------------------------
@@ -826,9 +892,13 @@
             var pw = prompt("New password for " + u.email + " (10 or more characters). Tell them it, and ask them to change it under their name.");
             if (pw) api("PATCH", "user", { id: u.id }, { password: pw }).then(function () { toast("Password reset."); }).catch(function (e) { toast(e.message); });
           } }), " · ",
-          h("button", { type: "button", class: "link", text: "Change access", onclick: function () { editAccess(u); } }));
+          h("button", { type: "button", class: "link", text: "Change access", onclick: function () { editAccess(u); } }),
+          u.mfaOn ? [" · ", h("button", { type: "button", class: "link", text: "Reset two-step", onclick: function () {
+            if (!confirm("Reset two-step sign-in for " + u.email + "? They are signed out and set it up again with a new key.")) return;
+            api("POST", "mfareset", { id: u.id }).then(function () { toast("Two-step reset."); teamPage(); }).catch(function (e) { toast(e.message); });
+          } })] : null);
         return h("tr", null, h("td", { text: u.name }), h("td", { text: u.email }), h("td", { text: u.role === "owner" ? "Owner (everything)" : (u.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") || "Nothing yet") }),
-          h("td", { text: u.active ? "Active" : "Switched off" }), h("td", null, actions));
+          h("td", { text: u.active ? "Active" : "Switched off" }), h("td", { text: u.mfaOn ? "On" : "Off" }), h("td", null, actions));
       });
       var err = errorLine();
       var form = h("form", { class: "panel" }, h("h3", { text: "Add someone" }),
@@ -842,9 +912,27 @@
       });
       show(h("h1", { text: "Team" }),
         h("p", { class: "muted", text: "Give each person their own sign-in, with only the businesses they run. Switching someone off, or changing their access, signs them out at once." }),
-        h("div", { class: "table-wrap" }, h("table", null, h("thead", null, h("tr", null, ["Name", "Email", "Can see", "", ""].map(function (t) { return h("th", { text: t }); }))), h("tbody", null, rows))),
-        h("br"), form);
+        h("div", { class: "table-wrap" }, h("table", null, h("thead", null, h("tr", null, ["Name", "Email", "Can see", "", "Two-step", ""].map(function (t) { return h("th", { text: t }); }))), h("tbody", null, rows))),
+        h("br"), securityPanel(), h("br"), form);
     }).catch(function (e) { show(h("h1", { text: "Team" }), h("p", { class: "error", text: e.message })); });
+  }
+
+  // "Require two-step for everyone", owner only.
+  function securityPanel() {
+    var box = h("div", { class: "panel" }, h("h3", { text: "Two-step sign-in for everyone" }));
+    api("GET", "security").then(function (sec) {
+      var check = h("input", { type: "checkbox", name: "requireMfa", checked: sec.requireMfa });
+      var err = errorLine();
+      check.addEventListener("change", function () {
+        setError(err, "");
+        api("PUT", "security", null, { requireMfa: check.checked }).then(function (s) {
+          toast(s.requireMfa ? "Everyone now needs two-step sign-in." : "Two-step sign-in is now optional.");
+        }).catch(function (e) { check.checked = !check.checked; setError(err, e.message); });
+      });
+      append(box, h("label", { class: "check" }, check, "Require two-step sign-in for everyone"),
+        h("p", { class: "small muted", text: "Anyone without it is asked to set it up straight after signing in, and can do nothing else until they have. Turn it on for yourself first, under your name." }), err);
+    }).catch(function (e) { append(box, h("p", { class: "error", text: e.message })); });
+    return box;
   }
 
   function editAccess(u) {
@@ -881,9 +969,143 @@
     submitter(form, err, function () {
       return api("POST", "password", null, { current: form.elements.current.value, next: form.elements.next.value }).then(function () { form.reset(); toast("Password changed. Other devices are signed out."); });
     });
+    var twoStep = h("div", { class: "panel" }, h("h3", { text: "Two-step sign-in" }), h("p", { class: "muted", text: "Loading…" }));
     show(h("h1", { text: me.name || me.email }),
       h("p", { class: "muted", text: me.email + ". " + (me.role === "owner" ? "Owner: you see everything." : "You can see " + me.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") + ".") }),
-      me.fromEnv ? h("p", { class: "info-box", text: "Your password is set in Vercel as ESTATE_OWNER_PASSWORD_HASH. Run npm run hash-password to make a new one." }) : form);
+      me.fromEnv ? h("p", { class: "info-box", text: "Your password is set in Vercel as ESTATE_OWNER_PASSWORD_HASH. Run npm run hash-password to make a new one." }) : form,
+      h("br"), twoStep);
+    drawTwoStep(twoStep);
+  }
+
+  function drawTwoStep(box) {
+    api("GET", "mfastatus").then(function (st) {
+      box.textContent = "";
+      append(box, h("h3", { text: "Two-step sign-in" }));
+      if (!st.on) {
+        append(box, h("p", { text: "Off. With it on, signing in needs your password and a six-digit code from an app on your phone, so a stolen password alone is not enough." }),
+          h("button", { type: "button", text: "Turn on two-step sign-in", onclick: function () { mfaSetupPage(false); } }));
+        return;
+      }
+      var err = errorLine();
+      var form = h("form", null, field("Current code from your app", h("input", { name: "code", inputmode: "numeric", autocomplete: "one-time-code", required: true, maxlength: 20 })), h("br"),
+        st.required ? null : h("button", { type: "submit", name: "off", class: "danger", text: "Turn off" }), " ",
+        h("button", { type: "button", class: "secondary", text: "Make new recovery codes", onclick: function () {
+          setError(err, "");
+          api("POST", "mfacodes", null, { code: form.elements.code.value }).then(function (b) { showRecoveryCodes(b.recoveryCodes, function () { accountPage(); }); }).catch(function (e) { setError(err, e.message); });
+        } }), err);
+      submitter(form, err, function () {
+        if (!confirm("Turn off two-step sign-in?")) return null;
+        return api("POST", "mfadisable", null, { code: form.elements.code.value }).then(function (b) { me = b.user; toast("Two-step sign-in is off."); accountPage(); });
+      });
+      append(box, h("p", { text: "On" + (st.since ? " since " + date(st.since) : "") + ". " + st.recoveryLeft + " of 8 recovery codes left." + (st.required ? " The owner requires it for everyone." : "") }), form);
+    }).catch(function (e) { box.textContent = ""; append(box, h("p", { class: "error", text: e.message })); });
+  }
+
+  // Set-up: a key to type into the app, then a code to prove it works.
+  // `forced` is true when the owner requires it and nothing else is allowed yet.
+  function mfaSetupPage(forced) {
+    show(h("h1", { text: "Turn on two-step sign-in" }), h("p", { class: "muted", text: "Loading…" }));
+    api("POST", "mfabegin").then(function (k) {
+      var err = errorLine();
+      var form = h("form", { class: "panel" },
+        h("h3", { text: "2. Type the six-digit code it shows" }),
+        field("Code", h("input", { name: "code", inputmode: "numeric", autocomplete: "one-time-code", required: true, maxlength: 7 })), h("br"),
+        h("button", { type: "submit", text: "Turn on" }), forced ? null : [" ", h("a", { href: "#/account", class: "button secondary", text: "Cancel" })], err);
+      submitter(form, err, function () {
+        return api("POST", "mfaenable", null, { code: form.elements.code.value }).then(function (b) {
+          me = b.user;
+          showRecoveryCodes(b.recoveryCodes, function () { location.hash = forced ? "#/" : "#/account"; render(); });
+        });
+      });
+      var key = h("p", null, h("code", { text: k.grouped }));
+      key.style.fontSize = "1.3em";
+      key.style.letterSpacing = "0.05em";
+      var uri = h("p", { class: "small muted" }, "Or, if your app takes a link: ", h("code", { text: k.uri }));
+      uri.style.wordBreak = "break-all";
+      show(h("h1", { text: "Turn on two-step sign-in" }),
+        forced ? h("p", { class: "alert-box", text: "The owner asks everyone to use two-step sign-in. Please set it up to carry on." }) : null,
+        h("div", { class: "panel" }, h("h3", { text: "1. Add this key to your authenticator app" }),
+          h("p", { text: "Open Microsoft Authenticator or Google Authenticator on your phone, choose to add an account, then enter this key by hand. Choose a time-based key if asked." }),
+          field("Account name", h("input", { value: "Witherslack Hall Estate (" + me.email + ")", readonly: true })), key, uri),
+        h("br"), form);
+      form.elements.code.focus();
+    }).catch(function (e) { show(h("h1", { text: "Two-step sign-in" }), h("p", { class: "error", text: e.message })); });
+  }
+
+  function showRecoveryCodes(codes, done) {
+    var list = h("ol", null, codes.map(function (c) { return h("li", null, h("code", { text: c })); }));
+    show(h("h1", { text: "Your recovery codes" }),
+      h("div", { class: "alert-box" }, h("p", { text: "Write these down or keep them in a password manager. They are shown only now. If you lose your phone, each code lets you sign in once instead of a six-digit code." })),
+      h("div", { class: "panel" }, list),
+      h("br"), h("button", { type: "button", text: "I have kept them safe", onclick: done }));
+  }
+
+  // ------------------------------------------------------------------------
+  // Backups (owner)
+  // ------------------------------------------------------------------------
+
+  function size(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+    return Math.max(1, Math.round(bytes / 1024)) + " KB";
+  }
+
+  function backupsPage() {
+    if (me.role !== "owner") return show(h("h1", { text: "Backups" }), h("p", { class: "error", text: "Only the owner can see backups." }));
+    show(h("h1", { text: "Backups" }), h("p", { class: "muted", text: "Loading…" }));
+    api("GET", "backups").then(function (res) {
+      var listPart;
+      if (!res.configured) {
+        listPart = h("div", { class: "info-box" }, h("p", { text: "Nightly backups are not set up yet. In Vercel, connect a Blob store (Storage, Blob) and set these: " + res.missing.join(", ") + "." }),
+          h("p", { class: "small", text: "BACKUP_KEY encrypts each backup. Keep a copy of it in a password manager as well: without it a backup cannot be opened." }));
+      } else {
+        listPart = h("div", { class: "table-wrap" }, h("table", null,
+          h("thead", null, h("tr", null, ["Backup", "Taken", "Size", ""].map(function (t, i) { return h("th", { class: i === 2 ? "num" : null, text: t }); }))),
+          h("tbody", null, res.backups.length ? res.backups.map(function (b) {
+            return h("tr", null, h("td", { text: b.pathname.replace("backups/", "") }), h("td", { text: when(b.uploadedAt) }), h("td", { class: "num", text: size(b.size) }),
+              h("td", null, h("button", { type: "button", class: "link", text: "Restore this", onclick: function () { restoreForm({ pathname: b.pathname }, b.pathname.replace("backups/", "")); } })));
+          }) : h("tr", null, h("td", { colspan: "4", class: "empty", text: "None yet. The first is taken tonight." })))));
+      }
+      var fileInput = h("input", { type: "file", accept: "application/json,.json" });
+      var fileErr = errorLine();
+      show(h("h1", { text: "Backups" }),
+        h("p", { class: "muted", text: "Everything in the estate database is backed up every night, encrypted, and kept for " + res.keepDays + " days." }),
+        h("div", { class: "panel" }, h("h3", { text: "Download a copy now" }),
+          h("p", { class: "small", text: "A full copy as a JSON file, not encrypted. It holds everything, including sign-in details, so keep it somewhere safe." }),
+          h("a", { class: "button", href: "/api/admin/?r=backupdownload", text: "Download backup" })),
+        h("br"), h("h2", { text: "Nightly backups" }), listPart,
+        h("br"), h("div", { class: "panel" }, h("h3", { text: "Restore from a file" }),
+          h("p", { class: "small", text: "A file downloaded here, or a nightly backup file (needs BACKUP_KEY to be set). Files over about 4 MB need the restore script instead: node scripts/restore.js <file>." }),
+          fileInput, " ", h("button", { type: "button", class: "secondary", text: "Check file", onclick: function () {
+            setError(fileErr, "");
+            var f = fileInput.files[0];
+            if (!f) return setError(fileErr, "Choose a file first.");
+            f.text().then(function (text) {
+              var snap;
+              try { snap = JSON.parse(text); } catch (e) { return setError(fileErr, "That file is not JSON."); }
+              restoreForm({ snapshot: snap }, f.name + (snap.takenAt ? ", taken " + when(snap.takenAt) : ""));
+            });
+          } }), fileErr));
+    }).catch(function (e) { show(h("h1", { text: "Backups" }), h("p", { class: "error", text: e.message })); });
+  }
+
+  function restoreForm(source, label) {
+    var err = errorLine();
+    var form = h("form", { class: "panel" },
+      h("div", { class: "alert-box" }, h("p", { text: "This replaces everything in the estate database with the backup: every record, setting, user and log. Anything added since the backup was taken is lost." + (ready.backups ? " A copy of things as they are now is saved first." : "") })),
+      h("p", null, "Backup: ", h("b", { text: label })),
+      field("Type RESTORE to confirm", h("input", { name: "confirm", required: true, autocomplete: "off" })), h("br"),
+      h("button", { type: "submit", class: "danger", text: "Restore" }), " ", h("a", { href: "#/backups", class: "button secondary", text: "Cancel", onclick: function (e) { e.preventDefault(); backupsPage(); } }), err);
+    submitter(form, err, function () {
+      if (form.elements.confirm.value !== "RESTORE") throw new Error("Type RESTORE in capitals to confirm.");
+      var payload = { confirm: "RESTORE" };
+      if (source.pathname) payload.pathname = source.pathname; else payload.snapshot = source.snapshot;
+      return api("POST", "restore", null, payload).then(function (b) {
+        toast("Restored " + b.counts.records + " records.");
+        // Users may have changed; check the session again.
+        return api("GET", "session").then(function (s) { me = s.user; location.hash = "#/"; render(); });
+      });
+    });
+    show(h("h1", { text: "Restore a backup" }), form);
   }
 
   // ------------------------------------------------------------------------

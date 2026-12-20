@@ -12,6 +12,7 @@
 
 const crypto = require("crypto");
 const { store } = require("./store");
+const totp = require("./totp");
 
 const COOKIE = "estate_admin";
 const SESSION_HOURS = 12;
@@ -135,13 +136,125 @@ async function findUserById(id) {
   return store.get("users", id);
 }
 
-// The signed-in person, or null.
-async function currentUser(req) {
+// ---------------------------------------------------------------------------
+// Two-step sign-in
+//
+// A person's TOTP secret and the hashes of their recovery codes live on their
+// user record under `mfa`. The env owner has no record, so theirs is the store
+// doc "mfa:owner". The owner can require two-step for everyone (doc
+// "settings:security"); anyone without it is then held on the set-up screen.
+// ---------------------------------------------------------------------------
+
+const MFA_FAILS_MAX = 5;
+const MFA_FAILS_WINDOW = 15 * 60 * 1000;
+const TICKET_MINUTES = 5;
+
+async function securitySettings() {
+  return { requireMfa: false, ...((await store.getDoc("settings:security")) || {}) };
+}
+
+async function getMfa(user) {
+  if (!user) return {};
+  if (user.fromEnv) return (await store.getDoc("mfa:owner")) || {};
+  const fresh = await store.get("users", user.id);
+  return (fresh && fresh.mfa) || {};
+}
+
+async function saveMfa(user, mfa) {
+  if (user.fromEnv) return store.setDoc("mfa:owner", mfa);
+  const fresh = await store.get("users", user.id);
+  if (!fresh) throw new Error("User not found");
+  await store.put("users", { ...fresh, mfa });
+}
+
+function mfaOn(mfa) {
+  return Boolean(mfa && mfa.enabled && mfa.secret);
+}
+
+function hashCode(code) {
+  return crypto.createHash("sha256").update(normaliseCode(code)).digest("hex");
+}
+function normaliseCode(code) {
+  return String(code || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+// Eight single-use codes like "k3m9p-x2c7d". Only their hashes are kept.
+function newRecoveryCodes() {
+  const codes = [];
+  for (let i = 0; i < 8; i++) {
+    const raw = totp.base32Encode(crypto.randomBytes(7)).slice(0, 10).toLowerCase();
+    codes.push(`${raw.slice(0, 5)}-${raw.slice(5)}`);
+  }
+  return { codes, hashes: codes.map(hashCode) };
+}
+
+// Too many wrong codes for one person locks code entry for a while, on every
+// server instance (the count is in the store, not memory).
+async function mfaLocked(userId) {
+  const f = await store.getDoc(`mfa-fails:${userId}`);
+  return Boolean(f && f.n >= MFA_FAILS_MAX && Date.now() - f.since < MFA_FAILS_WINDOW);
+}
+async function noteMfaFail(userId) {
+  const f = await store.getDoc(`mfa-fails:${userId}`);
+  const fresh = !f || Date.now() - f.since >= MFA_FAILS_WINDOW;
+  await store.setDoc(`mfa-fails:${userId}`, fresh ? { n: 1, since: Date.now() } : { n: f.n + 1, since: f.since });
+}
+async function clearMfaFails(userId) {
+  await store.setDoc(`mfa-fails:${userId}`, null);
+}
+
+// Checks a six-digit code or a recovery code. A code from the app is refused a
+// second time (same 30 second step); a recovery code is struck off once used.
+// Returns "code", "recovery" or null.
+async function checkSecondFactor(user, given) {
+  const mfa = await getMfa(user);
+  if (!mfaOn(mfa)) return null;
+  const text = String(given || "").trim();
+  if (/^\d{3}\s?\d{3}$/.test(text)) {
+    const step = totp.verify(mfa.secret, text.replace(/\s/g, ""));
+    if (step === null || step <= (mfa.lastStep || -1)) return null;
+    await saveMfa(user, { ...mfa, lastStep: step });
+    return "code";
+  }
+  const h = hashCode(text);
+  const list = mfa.recovery || [];
+  const i = list.findIndex((x) => x.length === h.length && crypto.timingSafeEqual(Buffer.from(x), Buffer.from(h)));
+  if (i === -1) return null;
+  await saveMfa(user, { ...mfa, recovery: list.filter((_, j) => j !== i) });
+  return "recovery";
+}
+
+// A short-lived token that says "this password was right"; the code finishes
+// the sign-in. Typed, so it can never stand in for a session cookie.
+function mfaTicket(user) {
+  return sign({ t: "mfa", sub: user.id, v: user.sessionVersion || 0, exp: Date.now() + TICKET_MINUTES * 60 * 1000 });
+}
+async function userFromTicket(ticket) {
+  const p = unsign(ticket);
+  if (!p || p.t !== "mfa") return null;
+  const user = await findUserById(p.sub);
+  if (!user || !user.active || (user.sessionVersion || 0) !== p.v) return null;
+  return user;
+}
+
+// The signed-in person and whether they still have to set up two-step, or null.
+async function sessionState(req) {
   const session = unsign(readCookie(req, COOKIE));
-  if (!session) return null;
+  // Typed tokens (sign-in tickets) are not sessions.
+  if (!session || session.t) return null;
   const user = await findUserById(session.sub);
   if (!user || !user.active || (user.sessionVersion || 0) !== session.v) return null;
-  return user;
+  const sec = await securitySettings();
+  const setupRequired = sec.requireMfa === true && !mfaOn(await getMfa(user));
+  return { user, setupRequired };
+}
+
+// The signed-in person, or null. Someone who must still set up two-step sign-in
+// counts as not signed in everywhere except the few /api/admin routes that let
+// them do it.
+async function currentUser(req) {
+  const s = await sessionState(req);
+  return s && !s.setupRequired ? s.user : null;
 }
 
 function canSee(user, business) {
@@ -150,7 +263,8 @@ function canSee(user, business) {
 
 function publicUser(user) {
   if (!user) return null;
-  const { passwordHash, ...rest } = user;
+  const { passwordHash, mfa, ...rest } = user;
+  if (!user.fromEnv) rest.mfaOn = mfaOn(mfa);
   return rest;
 }
 
@@ -162,6 +276,18 @@ module.exports = {
   startSession,
   endSession,
   currentUser,
+  sessionState,
+  securitySettings,
+  getMfa,
+  saveMfa,
+  mfaOn,
+  newRecoveryCodes,
+  checkSecondFactor,
+  mfaLocked,
+  noteMfaFail,
+  clearMfaFails,
+  mfaTicket,
+  userFromTicket,
   findUserByEmail,
   findUserById,
   normaliseEmail,

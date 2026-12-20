@@ -179,12 +179,35 @@
   }
   UI.calendarTable = calendarTable;
 
+  // Tabs grouped by what people come to do. Keys are register names or a
+  // module page's key; anything a later module adds lands under "More".
+  var TAB_GROUPS = [
+    ["Overview", ["overview", "calendar", "map", "boardpack"]],
+    ["Property", ["properties", "tenancies", "rentroll", "repairs", "repairsboard", "inspections", "documents"]],
+    ["Compliance", ["gaps", "certificates", "obligations", "insurance"]],
+    ["Grants", ["grants", "grantincome", "evidence"]],
+    ["Governance", ["risks", "decisions"]],
+    ["Data", ["import", "xero"]],
+  ];
+  var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks" };
+
   function tabs(current) {
-    var items = [["#/estate", "Overview", "overview"], ["#/calendar", "Calendar", "calendar"]];
-    (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate" && r.tab !== false) items.push(["#/reg/" + r.name, r.label, r.name]); });
-    if (UI.extraTabs) UI.extraTabs.forEach(function (t) { items.push(t); });
-    return h("nav", { class: "tabs" }, items.map(function (t) {
-      return h("a", { href: t[0], "aria-current": t[2] === current ? "page" : null, text: t[1] });
+    var byKey = { overview: ["#/estate", "Overview"], calendar: ["#/calendar", "Calendar"] };
+    (UI.meta.registers || []).forEach(function (r) { if (r.area === "estate" && r.tab !== false) byKey[r.name] = ["#/reg/" + r.name, r.label]; });
+    // A module page wins over a plain register list with the same key (Risks).
+    (UI.extraTabs || []).forEach(function (t) { byKey[t[2]] = [t[0], t[1]]; });
+    var used = {};
+    var groups = TAB_GROUPS.map(function (g) {
+      return [g[0], g[1].filter(function (k) { if (byKey[k]) { used[k] = true; return true; } return false; })];
+    });
+    var rest = Object.keys(byKey).filter(function (k) { return !used[k]; });
+    if (rest.length) groups.push(["More", rest]);
+    if (current === "reg-risks") current = "risks";
+    return h("div", { class: "tab-groups" }, groups.filter(function (g) { return g[1].length; }).map(function (g) {
+      var row = h("nav", { class: "tabs", "aria-label": g[0] }, h("span", { class: "tabs__label", text: g[0] }), g[1].map(function (k) {
+        return h("a", { href: byKey[k][0], "aria-current": k === current ? "page" : null, text: TAB_LABELS[k] || byKey[k][1] });
+      }));
+      return row;
     }));
   }
   UI.tabs = tabs;
@@ -302,6 +325,7 @@
         if (el.tagName === "SELECT" && !el.querySelector("option[value='" + UI.preset[k] + "']")) {
           el.appendChild(h("option", { value: UI.preset[k], text: UI.preset[k] }));
         }
+        if (el.type === "checkbox") { el.checked = Boolean(UI.preset[k]); return; }
         el.value = UI.preset[k];
       });
       UI.preset = null;

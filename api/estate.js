@@ -146,6 +146,7 @@ const routes = {
   "POST item": async ({ user, q, body, ctx }) => {
     const reg = registerFor(q, user);
     const rec = core.create(reg, body, { by: user.email, ctx });
+    if (reg.validateAsync) await reg.validateAsync(rec, ctx);
     await store.put(E.collection(reg.name), rec);
     await audit(user, `added ${reg.singular.toLowerCase()}`, rec.id, E.title(reg, rec));
     return { record: rec };
@@ -154,6 +155,7 @@ const routes = {
   "PATCH item": async ({ user, q, body, ctx }) => {
     const { reg, rec } = await loadItem(q, user);
     const next = core.update(reg, rec, body, user.email, { ctx });
+    if (reg.validateAsync) await reg.validateAsync(next, ctx);
     if (next.updatedAt !== rec.updatedAt) {
       await store.put(E.collection(reg.name), next);
       await audit(user, `changed ${reg.singular.toLowerCase()}`, rec.id, next.history[next.history.length - 1].detail);
@@ -240,6 +242,14 @@ for (const mod of E.MODULES) {
   }
 }
 
+const publicRoutes = {};
+for (const mod of E.MODULES) {
+  for (const [key, fn] of Object.entries(mod.publicRoutes || {})) {
+    if (routes[key] || publicRoutes[key]) throw new Error(`Public route ${key} from ${mod.name} clashes`);
+    publicRoutes[key] = fn;
+  }
+}
+
 // Weekly digest for Vercel Cron: GET /api/estate?r=digest with the cron secret.
 async function digest(req, res) {
   const secret = process.env.CRON_SECRET;
@@ -259,6 +269,23 @@ module.exports = async (req, res) => {
     res.status(500).json({ error: "Digest failed." });
   });
   const route = `${req.method} ${String(q.r || "")}`;
+  // Routes a module marks public run without a session, for callbacks such as
+  // Xero's OAuth redirect, which arrives without our SameSite=Strict cookie.
+  // They must check their own signed state.
+  const open = publicRoutes[route];
+  if (open) {
+    try {
+      if (!isStoreConfigured()) deny(503, "The estate database is not connected yet.");
+      const out = await open({ req, res, q, ctx: E.context() });
+      if (out !== undefined) res.status(200).json(out);
+    } catch (err) {
+      if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+      if (err instanceof InputError) return res.status(400).json({ error: err.message });
+      console.error("Estate public route error", route, err);
+      return res.status(500).json({ error: "Something went wrong." });
+    }
+    return undefined;
+  }
   const handler = routes[route];
   try {
     if (!handler) deny(404, "Not found.");

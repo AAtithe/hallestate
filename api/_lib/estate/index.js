@@ -6,7 +6,7 @@ const { today } = require("../../../assets/js/stays");
 
 const RESERVED = ["id", "reg", "notes", "history", "archived", "createdAt", "updatedAt"];
 
-const MODULES = ["properties", "compliance", "grants", "people"].map((name) => ({ name, ...require(`./${name}`) }));
+const MODULES = ["properties", "compliance", "grants", "people", "repairs", "evidence", "insurance", "governance", "xero", "map"].map((name) => ({ name, ...require(`./${name}`) }));
 
 const REGISTERS = {};
 for (const mod of MODULES) {
@@ -16,6 +16,8 @@ for (const mod of MODULES) {
     for (const f of reg.fields) {
       if (RESERVED.includes(f.key)) throw new Error(`${reg.name}.${f.key}: "${f.key}" is reserved, choose another key`);
     }
+    const clash = Object.values(REGISTERS).find((r) => r.prefix === reg.prefix);
+    if (clash) throw new Error(`${reg.name} and ${clash.name} both use the id prefix ${reg.prefix}`);
     REGISTERS[reg.name] = { ...reg, area: reg.area || mod.area, module: mod.name };
   }
 }

@@ -30,6 +30,33 @@ function filePath() {
 // Redis over REST
 // ---------------------------------------------------------------------------
 
+// Keys in a backup: "estate:<collection>" hashes, "estate:doc:<key>" strings
+// and "estate:log:<key>" lists.
+function splitKey(key) {
+  const rest = key.slice(PREFIX.length);
+  if (rest.startsWith("doc:")) return ["docs", rest.slice(4)];
+  if (rest.startsWith("log:")) return ["logs", rest.slice(4)];
+  return ["collections", rest];
+}
+
+function emptySnapshot(kind) {
+  return { version: 1, takenAt: new Date().toISOString(), kind, collections: {}, docs: {}, logs: {} };
+}
+
+// Only the three shapes the store writes are accepted back.
+function checkSnapshot(snap) {
+  if (!snap || typeof snap !== "object" || snap.version !== 1) throw new Error("That is not an estate backup (version 1).");
+  for (const part of ["collections", "docs", "logs"]) {
+    if (snap[part] == null || typeof snap[part] !== "object" || Array.isArray(snap[part])) throw new Error(`The backup has no ${part}.`);
+  }
+  for (const [col, recs] of Object.entries(snap.collections)) {
+    if (!recs || typeof recs !== "object" || Array.isArray(recs)) throw new Error(`Collection ${col} is not a set of records.`);
+  }
+  for (const [key, list] of Object.entries(snap.logs)) {
+    if (!Array.isArray(list)) throw new Error(`Log ${key} is not a list.`);
+  }
+}
+
 async function redis(commands) {
   const env = redisEnv();
   const res = await fetch(`${env.url}/pipeline`, {
@@ -44,6 +71,18 @@ async function redis(commands) {
     if (r.error) throw new Error(`Redis: ${r.error}`);
     return r.result;
   });
+}
+
+// Every key under the estate prefix. SCAN may repeat a key, hence the Set.
+async function scanKeys() {
+  const keys = new Set();
+  let cursor = "0";
+  do {
+    const [[next, batch]] = await redis([["SCAN", cursor, "MATCH", PREFIX + "*", "COUNT", 500]]);
+    cursor = String(next);
+    for (const k of batch || []) keys.add(k);
+  } while (cursor !== "0");
+  return [...keys];
 }
 
 const redisStore = {
@@ -85,6 +124,51 @@ const redisStore = {
   async readLog(key, n) {
     const [rows] = await redis([["LRANGE", PREFIX + "log:" + key, 0, n - 1]]);
     return (rows || []).map((r) => JSON.parse(r));
+  },
+  async dump() {
+    const snap = emptySnapshot("redis");
+    const unique = await scanKeys();
+    for (let i = 0; i < unique.length; i += 100) {
+      const chunk = unique.slice(i, i + 100);
+      const types = await redis(chunk.map((k) => ["TYPE", k]));
+      const reads = chunk.map((k, j) => (types[j] === "hash" ? ["HGETALL", k] : types[j] === "list" ? ["LRANGE", k, 0, -1] : ["GET", k]));
+      const values = await redis(reads);
+      chunk.forEach((k, j) => {
+        const [part, name] = splitKey(k);
+        const t = types[j];
+        if (t === "hash") {
+          const flat = values[j] || [];
+          const recs = {};
+          for (let n = 0; n < flat.length; n += 2) recs[flat[n]] = JSON.parse(flat[n + 1]);
+          snap.collections[name] = recs;
+        } else if (t === "list") {
+          snap.logs[name] = (values[j] || []).map((r) => JSON.parse(r));
+        } else if (t === "string" && part === "docs") {
+          snap.docs[name] = values[j] == null ? null : JSON.parse(values[j]);
+        }
+      });
+    }
+    return snap;
+  },
+  async restore(snap) {
+    checkSnapshot(snap);
+    // Everything under the prefix goes first, so nothing old lingers.
+    const cmds = (await scanKeys()).map((k) => ["DEL", k]);
+    for (const [col, recs] of Object.entries(snap.collections)) {
+      const pairs = Object.entries(recs);
+      // HSET in slices so no single command is huge.
+      for (let i = 0; i < pairs.length; i += 100) {
+        cmds.push(["HSET", PREFIX + col, ...pairs.slice(i, i + 100).flatMap(([id, rec]) => [id, JSON.stringify(rec)])]);
+      }
+    }
+    for (const [key, value] of Object.entries(snap.docs)) {
+      if (value != null) cmds.push(["SET", PREFIX + "doc:" + key, JSON.stringify(value)]);
+    }
+    for (const [key, list] of Object.entries(snap.logs)) {
+      for (let i = 0; i < list.length; i += 100) cmds.push(["RPUSH", PREFIX + "log:" + key, ...list.slice(i, i + 100).map((e) => JSON.stringify(e))]);
+    }
+    for (let i = 0; i < cmds.length; i += 200) await redis(cmds.slice(i, i + 200));
+    return counts(snap);
   },
 };
 
@@ -154,7 +238,28 @@ const fileStore = {
   async readLog(key, n) {
     return clone((readFile().logs[key] || []).slice(0, n));
   },
+  async dump() {
+    const data = readFile();
+    return { ...emptySnapshot("file"), collections: data.collections || {}, docs: data.docs || {}, logs: data.logs || {} };
+  },
+  async restore(snap) {
+    checkSnapshot(snap);
+    writeFile({ collections: clone(snap.collections), docs: clone(snap.docs), logs: clone(snap.logs) });
+    return counts(snap);
+  },
 };
+
+// How much a snapshot holds, for the screen and the restore script.
+function counts(snap) {
+  const collections = {};
+  for (const [col, recs] of Object.entries(snap.collections || {})) collections[col] = Object.keys(recs).length;
+  return {
+    collections,
+    records: Object.values(collections).reduce((a, b) => a + b, 0),
+    docs: Object.keys(snap.docs || {}).length,
+    logEntries: Object.values(snap.logs || {}).reduce((a, l) => a + l.length, 0),
+  };
+}
 
 function backend() {
   if (redisEnv()) return redisStore;
@@ -181,4 +286,4 @@ const store = new Proxy(
   }
 );
 
-module.exports = { store, isStoreConfigured };
+module.exports = { store, isStoreConfigured, counts, checkSnapshot };

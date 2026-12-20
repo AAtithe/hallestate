@@ -1,6 +1,7 @@
 // Estate property screens: the overview card, property and tenancy record
-// panels, list filters and the rent roll page. Data comes from
-// api/_lib/estate/properties.js.
+// panels, list filters, the rent roll page, printable notices and letters,
+// and the missing documents page. Data comes from
+// api/_lib/estate/properties.js and notices.js.
 (function () {
   "use strict";
   var A = window.EstateAdmin;
@@ -43,11 +44,49 @@
   // Property record
   // ------------------------------------------------------------------------
 
+  // VAT on rent follows the property's option to tax; dwellings are never opted.
+  function vatPanel(rec) {
+    var text;
+    if (rec.kind === "dwelling") text = "A dwelling: rent is exempt from VAT and the property cannot be opted to tax.";
+    else if (rec.optionToTax) text = "Opted to tax" + (rec.optedOn ? " on " + A.date(rec.optedOn) : "") + ". VAT is charged on the rent." +
+      (rec.hmrcNotified ? " HMRC notified on " + A.date(rec.hmrcNotified) + "." : " No date recorded for notifying HMRC (form VAT1614A, within 30 days).");
+    else text = "Not opted to tax. Commercial rent is exempt from VAT unless the estate opts. An option covers the whole building or land, lasts 20 years and must be notified to HMRC within 30 days. Check with the tax adviser before opting.";
+    return h("section", { class: "panel" }, h("h3", { text: "VAT" }), h("p", { class: "small", text: text }));
+  }
+
+  function locationPanel(rec) {
+    var has = rec.lat !== null && rec.lat !== undefined && rec.lng !== null && rec.lng !== undefined;
+    var points = (rec.boundary || []).length;
+    return h("section", { class: "panel" },
+      h("h3", { text: "Location and documents" }),
+      has ? h("p", null, h("a", { href: "https://www.openstreetmap.org/?mlat=" + encodeURIComponent(rec.lat) + "&mlon=" + encodeURIComponent(rec.lng) + "#map=16/" + rec.lat + "/" + rec.lng,
+        target: "_blank", rel: "noopener", text: "Open on the map" }), rec.locationApprox ? h("span", { class: "small muted", text: " (approximate)" }) : null) :
+        h("p", { class: "small muted", text: "No location recorded. Edit the property and add the latitude and longitude." }),
+      points ? h("p", { class: "small muted", text: "Boundary of " + points + " points recorded." }) : null,
+      rec.documentsFolder ? h("p", null, h("a", { href: rec.documentsFolder, target: "_blank", rel: "noopener", text: "Open the documents folder" })) :
+        h("p", { class: "small muted", text: "No documents folder linked. Add the SharePoint folder for this property's leases, certificates and photos." }));
+  }
+
+  // Missing documents for one property, filled in when the check answers.
+  function documentsPanel(rec) {
+    var body = h("div", null, h("p", { class: "small muted", text: "Checking…" }));
+    A.api("GET", "documentcheck", { property: rec.id }).then(function (d) {
+      body.textContent = "";
+      var items = [];
+      (d.certificates || []).forEach(function (c) { items.push(h("li", null, h("a", { href: "#/reg/certificates/" + c.id, text: c.title }), " has no copy linked")); });
+      d.tenancies.forEach(function (t) { items.push(h("li", null, h("a", { href: "#/reg/tenancies/" + t.id, text: t.tenant }), " has no lease linked")); });
+      if (d.properties.length) items.unshift(h("li", { text: "No documents folder for the property" }));
+      A.append(body, items.length ? h("ul", { class: "small" }, items) : h("p", { class: "small muted", text: "Every document is linked." }));
+    }).catch(function (e) { body.textContent = e.message; });
+    return h("section", { class: "panel" }, h("div", { class: "bar" }, h("h3", { text: "Missing documents" }), h("a", { href: "#/documents", class: "small", text: "All properties" })), body);
+  }
+
   UI.detail.properties = function (rec, rel) {
     rel = rel || {};
+    var vatDefault = rec.kind !== "dwelling" && Boolean(rec.optionToTax);
     var out = [
       h("section", { class: "panel" },
-        h("div", { class: "bar" }, h("h3", { text: "Tenancies" }), UI.addLink("tenancies", "Add a tenancy", { property: rec.id, status: "current" })),
+        h("div", { class: "bar" }, h("h3", { text: "Tenancies" }), UI.addLink("tenancies", "Add a tenancy", { property: rec.id, status: "current", vatOnRent: vatDefault })),
         h("p", { class: "small muted", text: rec.occupancy + (rec.annualRent ? ", " + A.money(rec.annualRent) + " a year" : "") }),
         h("div", { class: "table-wrap" }, UI.relatedTable("tenancies", rel.tenancies, ["tenancyType", "rent", "startDate", "endDate", "status", "arrears"]))),
     ];
@@ -56,6 +95,7 @@
         h("div", { class: "bar" }, h("h3", { text: "Certificates" }), UI.addLink("certificates", "Add a certificate", { property: rec.id })),
         h("div", { class: "table-wrap" }, UI.relatedTable("certificates", rel.certificates, ["certType", "issued", "expires"]))));
     }
+    out.push(locationPanel(rec), vatPanel(rec), documentsPanel(rec));
     return h("div", null, out);
   };
 
@@ -83,6 +123,161 @@
     return f;
   }
 
+  // ------------------------------------------------------------------------
+  // Printable notices and letters
+  // ------------------------------------------------------------------------
+
+  function letterhead(d) {
+    return h("div", null,
+      h("h2", { text: d.landlord.name }),
+      h("p", { class: "small", text: d.landlord.address }),
+      d.date ? h("p", { text: longDate(d.date) }) : null);
+  }
+
+  function longDate(iso) {
+    return iso ? new Date(iso + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }) : "-";
+  }
+
+  function rows(pairs) {
+    return h("table", null, h("tbody", null, pairs.map(function (p) {
+      return h("tr", null, h("th", { text: p[0], style: "text-align:left;width:40%" }), h("td", { text: p[1] }));
+    })));
+  }
+
+  function section13Doc(d) {
+    return h("div", null,
+      letterhead({ landlord: d.landlord }),
+      h("h1", { text: d.title }),
+      h("p", { class: "info-box", text: "This is not the notice. The prescribed form, Form 4A as updated for the Renters' Rights Act 2025, must be used. This sheet gives the figures to complete it." }),
+      d.errors.length ? h("div", { class: "alert-box" }, h("strong", { text: "Problems to fix before serving" }), h("ul", null, d.errors.map(function (e) { return h("li", { text: e }); }))) : null,
+      rows([
+        ["Landlord", d.landlord.name + ", " + d.landlord.address],
+        ["Tenant", d.tenant],
+        ["Property", d.property.address],
+        ["Tenancy type", typeName(d.tenancyType)],
+        ["Rent period", d.periodWord],
+        ["Tenancy began", d.tenancyStart ? longDate(d.tenancyStart) : "Not recorded"],
+        ["Last increase", d.lastIncrease ? longDate(d.lastIncrease) : "None recorded"],
+        ["Current rent", A.money(d.currentRentPerPeriod) + " a " + d.periodWord + " (" + A.money(d.currentRent) + " a year)"],
+        ["Proposed new rent", d.newRent ? A.money(d.newRentPerPeriod) + " a " + d.periodWord + " (" + A.money(d.newRent) + " a year)" : "-"],
+        ["Increase", d.increase !== null ? A.money(d.increase) + " a year" + (d.increasePercent !== null ? ", " + d.increasePercent + "%" : "") : "-"],
+        ["Notice served on", longDate(d.served)],
+        ["New rent starts", longDate(d.startDate)],
+        ["Earliest valid start", longDate(d.earliestStart) + (d.earliestPeriodStart !== d.earliestStart ? ", or " + longDate(d.earliestPeriodStart) + " as the next rent period date" : "")],
+      ]),
+      h("h3", { text: "Date checks" }),
+      h("ul", null, d.rules.map(function (r) { return h("li", { text: r.text + " Earliest: " + longDate(r.date) + "." }); })),
+      h("h3", { text: "Notes" }),
+      h("ul", null, d.notes.map(function (n) { return h("li", { text: n }); })));
+  }
+
+  function statementDoc(d) {
+    return h("div", null,
+      letterhead(d),
+      h("h1", { text: d.title }),
+      rows([["Tenant", d.tenant], ["Property", d.property.address], ["Rent", A.money(d.rent) + " a year, paid " + (FREQ[d.frequency] || "monthly")], ["Period", longDate(d.from) + " to " + longDate(d.to)]]),
+      h("br"),
+      h("table", null,
+        h("thead", null, h("tr", null, h("th", { text: "Date" }), h("th", { text: "Item" }), h("th", { class: "num", text: "Due" }), h("th", { class: "num", text: "Paid" }), h("th", { class: "num", text: "Balance" }))),
+        h("tbody", null, d.lines.map(function (l) {
+          return h("tr", null, h("td", { text: longDate(l.date) }), h("td", { text: l.text }), num(l.charge ? A.money(l.charge) : ""), num(l.paid ? A.money(l.paid) : ""), num(A.money(l.balance)));
+        })),
+        h("tfoot", null, h("tr", null, h("td", { colspan: "2", text: "Total" }), num(A.money(d.totals.due)), num(A.money(d.totals.received)), num(A.money(d.balance))))),
+      h("p", { text: d.totals.arrears ? "Balance owing: " + A.money(d.totals.arrears) + "." : d.totals.credit ? "In credit by " + A.money(d.totals.credit) + "." : "Nothing owing." }),
+      d.notes.map(function (n) { return h("p", { class: "small", text: n }); }));
+  }
+
+  function arrearsDoc(d) {
+    return h("div", null,
+      letterhead(d),
+      h("p", { text: d.tenant }),
+      h("p", { text: d.property.address }),
+      h("br"),
+      h("p", { text: d.salutation }),
+      h("p", null, h("strong", { text: d.subject })),
+      d.paragraphs.map(function (p) {
+        if (typeof p === "string") return h("p", { text: p });
+        return h("ul", null, p.list.map(function (x) { return h("li", { text: x }); }));
+      }),
+      d.signOff.map(function (line) { return line ? h("p", { text: line }) : h("br"); }));
+  }
+
+  // Draws a document in the main area with Back and Print. The site header and
+  // the buttons are hidden while the browser prints.
+  function printView(doc, back) {
+    var tools = h("div", { class: "bar" },
+      h("button", { type: "button", class: "secondary", text: "Back", onclick: back }),
+      h("button", { type: "button", text: "Print", onclick: function () {
+        var header = document.querySelector("header.top");
+        var hidden = [header, tools].filter(Boolean);
+        hidden.forEach(function (el) { el.style.display = "none"; });
+        var restore = function () { hidden.forEach(function (el) { el.style.display = ""; }); window.removeEventListener("afterprint", restore); };
+        window.addEventListener("afterprint", restore);
+        window.print();
+        restore();
+      } }));
+    A.show(tools, h("article", { class: "panel" }, doc));
+  }
+
+  var DOCS = { section13: section13Doc, statement: statementDoc, arrears: arrearsDoc };
+
+  function openNotice(rec, type, params) {
+    var q = { tenancy: rec.id, type: type };
+    Object.keys(params || {}).forEach(function (k) { q[k] = params[k]; });
+    return A.api("GET", "notice", q).then(function (d) {
+      printView(DOCS[type](d), function () { A.render(); });
+    });
+  }
+
+  function section13Form(rec) {
+    var err = A.errorLine();
+    var out = h("div");
+    var last = null;
+    var f = h("form", null,
+      h("div", { class: "row" },
+        A.field("New rent a year", h("input", { type: "text", name: "newRent", inputmode: "decimal", placeholder: "£", required: true })),
+        A.field("Notice served on", h("input", { type: "date", name: "served", value: A.todayIso(), required: true })),
+        A.field("New rent starts", h("input", { type: "date", name: "startDate" }))),
+      h("p", { class: "small muted", text: "Leave the start date blank to use the earliest valid rent period date." }),
+      h("button", { type: "submit", text: "Check the dates" }), err, out);
+    A.submitter(f, err, function () {
+      var rent = A.toPence(f.elements.newRent.value);
+      if (!rent || isNaN(rent)) throw new Error("Enter the new rent a year.");
+      var params = { newRent: rent, served: f.elements.served.value, startDate: f.elements.startDate.value };
+      return A.api("GET", "notice", { tenancy: rec.id, type: "section13", newRent: params.newRent, served: params.served, startDate: params.startDate }).then(function (d) {
+        last = params;
+        out.textContent = "";
+        A.append(out, h("br"),
+          h("div", { class: "stats" },
+            A.stat(A.date(d.earliestStart), "earliest start"),
+            A.stat(A.date(d.earliestPeriodStart), "next period date"),
+            A.stat(A.money(d.newRentPerPeriod) , "new rent a " + d.periodWord),
+            A.stat(d.increasePercent !== null ? d.increasePercent + "%" : "-", "increase")),
+          d.errors.length ? h("div", { class: "alert-box" }, h("ul", null, d.errors.map(function (e) { return h("li", { text: e }); }))) :
+            h("p", { class: "info-box", text: "The dates work. Complete Form 4A with these figures; this check is not the notice." }),
+          h("button", { type: "button", class: "secondary", text: "Print the figures", onclick: function () {
+            openNotice(rec, "section13", last).catch(function (e) { A.toast(e.message); });
+          } }));
+      });
+    });
+    return f;
+  }
+
+  function noticesPanel(rec) {
+    var open = function (type) {
+      return function () { openNotice(rec, type).catch(function (e) { A.toast(e.message); }); };
+    };
+    return h("section", { class: "panel" },
+      h("h3", { text: "Notices" }),
+      h("h4", { text: "Rent increase (section 13)" }),
+      h("p", { class: "small muted", text: "Works out the earliest date a new rent can start: the notice period for the rent period, 52 weeks since the last increase, and two months' notice under the Renters' Rights Act 2025. The notice itself must be on Form 4A." }),
+      section13Form(rec),
+      h("h4", { text: "Statements and letters" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "secondary", text: "Rent statement", onclick: open("statement") }),
+        h("button", { type: "button", class: "secondary", text: "Arrears letter", onclick: open("arrears") })));
+  }
+
   UI.detail.tenancies = function (rec, rel, reload) {
     rel = rel || {};
     var r = rel.rent || {};
@@ -102,7 +297,9 @@
       h("section", { class: "panel" },
         h("h3", { text: "Rent received" }),
         receiptForm(rec, reload), h("br"),
-        h("div", { class: "table-wrap" }, UI.relatedTable("rentReceipts", rel.receipts, ["date", "amount", "method", "reference"]))));
+        h("div", { class: "table-wrap" }, UI.relatedTable("rentReceipts", rel.receipts, ["date", "amount", "method", "reference"]))),
+      noticesPanel(rec),
+      rec.leaseUrl ? null : h("p", { class: "small muted", text: "No lease document linked. Edit the tenancy and add the link to the signed lease." }));
   };
 
   // ------------------------------------------------------------------------
@@ -131,7 +328,8 @@
         holder.textContent = "";
         var t = roll.totals;
         A.append(holder,
-          h("div", { class: "stats" }, A.stat(t.count, "current tenancies"), A.stat(A.money(t.rent), "rent a year"),
+          h("div", { class: "stats" }, A.stat(t.count, "current tenancies"), A.stat(A.money(t.net), "rent a year, net"),
+            A.stat(A.money(t.vat), "VAT a year"), A.stat(A.money(t.gross), "gross a year"),
             A.stat(A.money(t.due), "due this rent year"), A.stat(A.money(t.received), "received"), A.stat(t.arrears ? A.money(t.arrears) : 0, "arrears", true)),
           h("h2", { text: "By type" }),
           h("div", { class: "table-wrap" }, h("table", null,
@@ -141,19 +339,19 @@
             })))),
           h("h2", { text: "Tenancies" }),
           roll.rows.length ? h("div", { class: "table-wrap" }, h("table", null,
-            h("thead", null, h("tr", null, ["Property", "Tenant", "Type", "Rent a year", "Due", "Received", "Arrears", "Next due"].map(function (x, i) {
-              return h("th", { class: i >= 3 && i <= 6 ? "num" : null, text: x });
+            h("thead", null, h("tr", null, ["Property", "Tenant", "Type", "Rent a year", "VAT", "Due", "Received", "Arrears", "Next due"].map(function (x, i) {
+              return h("th", { class: i >= 3 && i <= 7 ? "num" : null, text: x });
             }))),
             h("tbody", null, roll.rows.map(function (r) {
               return h("tr", { class: "click", onclick: function () { location.hash = "#/reg/tenancies/" + r.id; } },
                 h("td", { text: r.propertyName }),
                 h("td", null, r.tenant, r.toConfirm ? [" ", h("span", { class: "pill requested", text: "To confirm" })] : null, r.staffHousing ? h("div", { class: "small muted", text: "Staff housing" }) : null),
                 h("td", { text: typeName(r.tenancyType) }),
-                num(A.money(r.rent)), num(A.money(r.rentDueToDate)), num(A.money(r.receivedToDate)),
+                num(A.money(r.rent)), num(r.vat ? A.money(r.vat) : "-"), num(A.money(r.rentDueToDate)), num(A.money(r.receivedToDate)),
                 h("td", { class: "num" }, r.arrears ? h("span", { class: "pill declined owed", text: A.money(r.arrears) }) : "-"),
                 h("td", { text: r.nextRentDue ? A.date(r.nextRentDue) : "-" }));
             })),
-            h("tfoot", null, h("tr", null, h("td", { colspan: "3", text: "Total" }), num(A.money(t.rent)), num(A.money(t.due)), num(A.money(t.received)), num(A.money(t.arrears)), h("td"))))) :
+            h("tfoot", null, h("tr", null, h("td", { colspan: "3", text: "Total" }), num(A.money(t.rent)), num(A.money(t.vat)), num(A.money(t.due)), num(A.money(t.received)), num(A.money(t.arrears)), h("td"))))) :
             h("p", { class: "muted", text: "No current tenancies match." }));
       }).catch(function (e) { holder.textContent = e.message; });
     }
@@ -164,7 +362,7 @@
       A.show(
         h("div", { class: "bar" }, h("h1", { text: "Rent roll" }), csv),
         UI.tabs("rentroll"),
-        h("p", { class: "muted", text: "Every current tenancy with its rent. Rent is due in advance on each period date; arrears are rent due so far this rent year less rent received." }),
+        h("p", { class: "muted", text: "Every current tenancy with its rent. Rent is due in advance on each period date; arrears are rent due so far this rent year less rent received. Rent is shown net; VAT at 20% is added where the property is opted to tax." }),
         h("div", { class: "row" }, A.field("Kind", kind), A.field("Type", type)),
         h("br"), holder);
       load();
@@ -173,4 +371,40 @@
 
   A.page("rentroll", rentRollPage);
   UI.extraTabs.push(["#/rentroll", "Rent roll", "rentroll"]);
+
+  // ------------------------------------------------------------------------
+  // Missing documents page
+  // ------------------------------------------------------------------------
+
+  function linkList(title, items, emptyText) {
+    return [h("h2", { text: title + " (" + items.length + ")" }),
+      items.length ? h("ul", null, items) : h("p", { class: "muted", text: emptyText })];
+  }
+
+  function documentsPage() {
+    var holder = h("div", null, h("p", { class: "muted", text: "Loading…" }));
+    UI.load().then(function () {
+      A.show(
+        h("h1", { text: "Documents" }),
+        UI.tabs("documents"),
+        h("p", { class: "muted", text: "Records with no document linked. Each property should have one SharePoint folder for its leases, certificates and photos." }),
+        holder);
+      return A.api("GET", "documentcheck");
+    }).then(function (d) {
+      holder.textContent = "";
+      A.append(holder,
+        linkList("Properties with no documents folder", d.properties.map(function (p) {
+          return h("li", null, h("a", { href: "#/reg/properties/" + p.id, text: p.name }));
+        }), "Every property has a folder."),
+        d.certificates ? linkList("Certificates with no copy", d.certificates.map(function (c) {
+          return h("li", null, h("a", { href: "#/reg/certificates/" + c.id, text: c.title }), ", " + c.propertyName);
+        }), "Every certificate has a copy.") : null,
+        linkList("Current tenancies with no lease", d.tenancies.map(function (t) {
+          return h("li", null, h("a", { href: "#/reg/tenancies/" + t.id, text: t.tenant }), ", " + t.propertyName);
+        }), "Every current tenancy has its lease."));
+    }).catch(function (e) { holder.textContent = e.message; });
+  }
+
+  A.page("documents", documentsPage);
+  UI.extraTabs.push(["#/documents", "Documents", "documents"]);
 })();

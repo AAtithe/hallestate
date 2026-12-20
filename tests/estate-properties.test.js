@@ -231,3 +231,235 @@ test("no arrears are reported until receipts are being recorded", () => {
   const from = make("tenancies", { property: "PR-1", tenant: "From", rent: 120000, rentFrequency: "monthly", startDate: "2020-01-01", rentTrackedFrom: "2026-12-01" });
   assert.equal(P.rentPosition(from, [], "2026-12-20").arrears, 10000);
 });
+
+// --------------------------------------------------------------------------
+// Location, VAT and the option to tax
+// --------------------------------------------------------------------------
+
+test("location and option to tax are validated", () => {
+  assert.throws(() => make("properties", { name: "Cottage", kind: "dwelling", optionToTax: true, optedOn: "2020-01-01" }), /dwelling cannot be opted/);
+  assert.throws(() => make("properties", { name: "Unit 1", kind: "commercial", optionToTax: true }), /date the option to tax was made/);
+  const unit = make("properties", { name: "Unit 1", kind: "commercial", optionToTax: true, optedOn: "2020-01-01" });
+  assert.equal(unit.optionToTax, true);
+  assert.throws(() => core.update(E.REGISTERS.properties, unit, { kind: "dwelling" }, "t"), /dwelling cannot be opted/);
+
+  assert.throws(() => make("properties", { name: "Field", kind: "land", lat: 54.25 }), /both latitude and longitude/);
+  assert.throws(() => make("properties", { name: "Field", kind: "land", lat: 95, lng: -2.8 }), /at most 90/);
+  assert.throws(() => make("properties", { name: "Field", kind: "land", boundary: "54.25,-2.87\nnot a point\n54.26,-2.88" }), /Boundary line 2/);
+  assert.throws(() => make("properties", { name: "Field", kind: "land", boundary: "54.25,-2.87\n54.26,-2.88" }), /at least three points/);
+  const field = make("properties", { name: "Field", kind: "land", lat: 54.25, lng: -2.87, boundary: " 54.25 , -2.87\n54.26 -2.88\n54.255,-2.86" });
+  assert.deepEqual(field.boundary, ["54.25,-2.87", "54.26,-2.88", "54.255,-2.86"]);
+
+  const key = (reg, k) => E.REGISTERS[reg].fields.find((f) => f.key === k);
+  for (const k of ["lat", "lng", "locationApprox", "boundary", "documentsFolder", "optionToTax", "optedOn"]) assert.ok(key("properties", k), k);
+  assert.equal(key("properties", "lat").group, "Location");
+  assert.equal(key("properties", "boundary").type, "list");
+  assert.match(key("properties", "optionToTax").help, /VAT1614A/);
+  assert.match(key("properties", "documentsFolder").help, /One folder per property/);
+  for (const k of ["vatOnRent", "lastIncrease", "leaseUrl"]) assert.ok(key("tenancies", k), k);
+});
+
+test("option to tax warnings: cooling-off and HMRC notice", async () => {
+  const derive = (p) => E.REGISTERS.properties.derive(p, fakeCtx({}));
+  const recent = await derive(make("properties", { name: "Unit 2", kind: "commercial", optionToTax: true, optedOn: "2026-11-01" }));
+  assert.ok(recent._warnings.some((w) => /less than three months ago.*tax adviser/.test(w)));
+  assert.ok(recent._warnings.some((w) => /VAT1614A/.test(w)));
+  const old = await derive(make("properties", { name: "Unit 3", kind: "commercial", optionToTax: true, optedOn: "2020-01-01", hmrcNotified: "2020-01-20" }));
+  assert.equal(old._warnings.length, 0);
+  const notOpted = await derive(make("properties", { name: "Unit 4", kind: "commercial" }));
+  assert.equal(notOpted._warnings.length, 0);
+});
+
+test("tenancy VAT follows the property's option", async () => {
+  const opted = make("properties", { name: "Unit 5", kind: "commercial", optionToTax: true, optedOn: "2020-01-01", hmrcNotified: "2020-01-10" });
+  const exempt = make("properties", { name: "Unit 6", kind: "commercial" });
+  const house = make("properties", { name: "House", kind: "dwelling" });
+  const ctx = fakeCtx({ properties: [opted, exempt, house] });
+  const derive = (input) => E.REGISTERS.tenancies.derive(make("tenancies", { tenant: "T", rent: 100, status: "current", startDate: "2026-12-01", ...input }), ctx);
+  const vatWarn = (d) => d._warnings.filter((w) => /VAT/.test(w));
+
+  assert.match(vatWarn(await derive({ property: opted.id }))[0], /opted to tax, but VAT is not marked/);
+  assert.equal(vatWarn(await derive({ property: opted.id, vatOnRent: true })).length, 0);
+  assert.match(vatWarn(await derive({ property: exempt.id, vatOnRent: true }))[0], /not recorded as opted/);
+  assert.equal(vatWarn(await derive({ property: exempt.id })).length, 0);
+  assert.match(vatWarn(await derive({ property: house.id, vatOnRent: true }))[0], /dwelling is exempt/);
+  assert.equal(vatWarn(await derive({ property: house.id })).length, 0);
+});
+
+test("rent roll: VAT column and net, VAT and gross totals", async () => {
+  const unit = make("properties", { name: "Unit 7", kind: "commercial", optionToTax: true, optedOn: "2020-01-01" });
+  const house = make("properties", { name: "House 7", kind: "dwelling" });
+  const a = make("tenancies", { property: unit.id, tenant: "Shop", status: "current", rent: 1000000, vatOnRent: true });
+  const b = make("tenancies", { property: house.id, tenant: "Family", status: "current", rent: 600000 });
+  const roll = await P.rentRoll(fakeCtx({ properties: [unit, house], tenancies: [a, b] }));
+  assert.equal(P.VAT_RATE, 0.2);
+  assert.equal(roll.rows.find((r) => r.id === a.id).vat, 200000);
+  assert.equal(roll.rows.find((r) => r.id === a.id).gross, 1200000);
+  assert.equal(roll.rows.find((r) => r.id === b.id).vat, 0);
+  assert.equal(roll.totals.net, 1600000);
+  assert.equal(roll.totals.vat, 200000);
+  assert.equal(roll.totals.gross, 1800000);
+  assert.equal(roll.totals.rent, 1600000);
+});
+
+// --------------------------------------------------------------------------
+// Notices
+// --------------------------------------------------------------------------
+
+function noticeCtx(tenancyInput, extra = {}, today = TODAY) {
+  const p = make("properties", { name: "Notice Cottage", kind: "dwelling", address: "1 Test Lane", postcode: "LA11 6ZZ" });
+  const t = make("tenancies", { property: p.id, tenant: "Ann Example", status: "current", tenancyType: "periodic", rent: 120000, rentFrequency: "monthly", ...tenancyInput });
+  const receipts = (extra.receipts || []).map((r) => receipt(t, r[0], r[1]));
+  return { t, p, ctx: fakeCtx({ properties: [p], tenancies: [t], rentReceipts: receipts }, today) };
+}
+
+test("section 13: monthly tenancy, Renters' Rights Act two months is the floor", async () => {
+  const { t, ctx } = noticeCtx({ startDate: "2025-01-15" });
+  const d = await P.notice({ tenancy: t.id, type: "section13", newRent: "132000", startDate: "2027-01-25" }, ctx);
+  const rule = (name) => d.rules.find((r) => r.rule === name);
+  assert.equal(rule("notice").date, "2027-01-20");
+  assert.equal(rule("52-weeks").date, "2026-01-14");
+  assert.equal(rule("rra-two-months").date, "2027-02-20");
+  assert.equal(d.earliestStart, "2027-02-20");
+  assert.equal(d.earliestPeriodStart, "2027-03-15");
+  assert.equal(d.errors.length, 1);
+  assert.match(d.errors[0], /two months' notice/);
+  assert.equal(d.ok, false);
+  assert.equal(d.newRentPerPeriod, 11000);
+  assert.equal(d.currentRentPerPeriod, 10000);
+  assert.equal(d.increasePercent, 10);
+  assert.equal(d.landlord.name, "Witherslack Hall Estate");
+  assert.equal(d.prescribedForm, "Form 4A");
+  assert.ok(d.notes.some((n) => /Form 4A.*Renters' Rights Act 2025.*not the notice/.test(n)));
+
+  // No start date given: the earliest rent period date is used and nothing is wrong.
+  const ok = await P.notice({ tenancy: t.id, type: "section13", newRent: "132000" }, ctx);
+  assert.equal(ok.startDate, "2027-03-15");
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.ok, true);
+});
+
+test("section 13: yearly, quarterly, last increase and pre-2026 service", async () => {
+  const yearly = noticeCtx({ startDate: "2020-04-01", rentFrequency: "yearly" });
+  const y = await P.notice({ tenancy: yearly.t.id, type: "section13", newRent: "130000", startDate: "2027-04-01" }, yearly.ctx);
+  assert.equal(y.earliestStart, "2027-06-20");
+  assert.equal(y.earliestPeriodStart, "2028-04-01");
+  assert.ok(y.errors.some((e) => /six months' notice/.test(e)));
+
+  const quarterly = noticeCtx({ startDate: "2020-03-25", rentFrequency: "quarterly" });
+  const q = await P.notice({ tenancy: quarterly.t.id, type: "section13", newRent: "130000" }, quarterly.ctx);
+  assert.equal(q.rules.find((r) => r.rule === "notice").date, "2027-03-20");
+  assert.equal(q.earliestStart, "2027-03-20");
+  assert.equal(q.earliestPeriodStart, "2027-03-25");
+
+  const raised = noticeCtx({ startDate: "2024-06-01", lastIncrease: "2026-06-01" });
+  const r = await P.notice({ tenancy: raised.t.id, type: "section13", newRent: "130000", startDate: "2027-04-01" }, raised.ctx);
+  assert.equal(r.rules.find((x) => x.rule === "52-weeks").date, "2027-05-31");
+  assert.equal(r.earliestStart, "2027-05-31");
+  assert.equal(r.earliestPeriodStart, "2027-06-01");
+  assert.ok(r.errors.some((e) => /52 weeks after the last increase/.test(e)));
+  assert.equal(r.errors.length, 1);
+
+  // Served before 1 May 2026: no two-month rule, one month for a monthly tenancy.
+  const before = noticeCtx({ startDate: "2020-01-10" }, {}, "2026-02-01");
+  const b = await P.notice({ tenancy: before.t.id, type: "section13", newRent: "130000", served: "2026-02-01" }, before.ctx);
+  assert.ok(!b.rules.some((x) => x.rule === "rra-two-months"));
+  assert.equal(b.earliestStart, "2026-03-01");
+  assert.equal(b.earliestPeriodStart, "2026-03-10");
+
+  // Wrong tenancy type, and a rent that does not go up.
+  const fbt = noticeCtx({ tenancyType: "fbt", startDate: "2020-01-10" });
+  const f = await P.notice({ tenancy: fbt.t.id, type: "section13", newRent: "100000" }, fbt.ctx);
+  assert.ok(f.errors.some((e) => /assured periodic/.test(e)));
+  assert.ok(f.errors.some((e) => /not higher/.test(e)));
+  await assert.rejects(P.notice({ tenancy: fbt.t.id, type: "eviction" }, fbt.ctx), /Choose a notice/);
+  await assert.rejects(P.notice({ tenancy: "TN-NONE", type: "statement" }, fbt.ctx), /Tenancy not found/);
+});
+
+test("rent statement and arrears letter", async () => {
+  const { t, ctx } = noticeCtx({ startDate: "2026-10-01" }, { receipts: [["2026-10-01", 10000], ["2026-11-03", 5000]] });
+  const s = await P.notice({ tenancy: t.id, type: "statement" }, ctx);
+  assert.equal(s.from, "2026-10-01");
+  assert.equal(s.lines.length, 5);
+  assert.deepEqual(s.lines.map((l) => l.balance), [10000, 0, 10000, 5000, 15000]);
+  assert.equal(s.balance, 15000);
+  assert.deepEqual(s.totals, { due: 30000, received: 15000, arrears: 15000, credit: 0 });
+  assert.equal(s.property.address, "1 Test Lane, LA11 6ZZ");
+
+  const a = await P.notice({ tenancy: t.id, type: "arrears" }, ctx);
+  assert.equal(a.amount, 15000);
+  assert.equal(a.since, "2026-11-01");
+  assert.deepEqual(a.periods, [
+    { date: "2026-11-01", due: 10000, paid: 5000, outstanding: 5000 },
+    { date: "2026-12-01", due: 10000, paid: 0, outstanding: 10000 },
+  ]);
+  const text = JSON.stringify(a.paragraphs);
+  assert.match(text, /£150\.00/);
+  assert.match(text, /Citizens Advice/);
+  assert.match(text, /get in touch/);
+  assert.doesNotMatch(text, /court|evict|possession|legal action|bailiff/i);
+  assert.equal(a.salutation, "Dear Ann Example,");
+
+  // Landlord details come from the environment when set.
+  process.env.ESTATE_LANDLORD_NAME = "Test Estate";
+  try {
+    assert.equal((await P.notice({ tenancy: t.id, type: "arrears" }, ctx)).landlord.name, "Test Estate");
+  } finally {
+    delete process.env.ESTATE_LANDLORD_NAME;
+  }
+
+  const paid = noticeCtx({ startDate: "2026-12-01" }, { receipts: [["2026-12-01", 10000]] });
+  await assert.rejects(P.notice({ tenancy: paid.t.id, type: "arrears" }, paid.ctx), /no arrears/);
+  const untracked = noticeCtx({ startDate: "2026-12-01", rentTrackedFrom: null });
+  await assert.rejects(P.notice({ tenancy: untracked.t.id, type: "statement" }, untracked.ctx), /not being recorded/);
+});
+
+// --------------------------------------------------------------------------
+// Documents
+// --------------------------------------------------------------------------
+
+test("document check lists records with nothing linked", async () => {
+  const filed = make("properties", { name: "Filed", kind: "dwelling", documentsFolder: "https://example.sharepoint.com/filed" });
+  const bare = make("properties", { name: "Bare", kind: "dwelling" });
+  const leased = make("tenancies", { property: filed.id, tenant: "Leased", status: "current", rent: 100, leaseUrl: "https://example.sharepoint.com/lease" });
+  const noLease = make("tenancies", { property: filed.id, tenant: "No Lease", status: "current", rent: 100 });
+  const ended = make("tenancies", { property: bare.id, tenant: "Gone", status: "ended", rent: 100 });
+  const certs = E.REGISTERS.certificates ? [
+    make("certificates", { property: filed.id, certType: "gas", issued: "2026-06-01", expires: "2027-06-01", documentUrl: "https://example.sharepoint.com/gas" }),
+    make("certificates", { property: bare.id, certType: "eicr", issued: "2024-06-01", expires: "2029-06-01" }),
+  ] : [];
+  const ctx = fakeCtx({ properties: [filed, bare], tenancies: [leased, noLease, ended], certificates: certs });
+  const d = await P.documentCheck(ctx);
+  assert.deepEqual(d.properties.map((p) => p.name), ["Bare"]);
+  assert.deepEqual(d.tenancies.map((t) => t.tenant), ["No Lease"]);
+  if (E.REGISTERS.certificates) {
+    assert.equal(d.certificates.length, 1);
+    assert.equal(d.certificates[0].propertyName, "Bare");
+  }
+  const one = await P.documentCheck(ctx, filed.id);
+  assert.equal(one.properties.length, 0);
+  assert.equal(one.tenancies.length, 1);
+  assert.equal(one.counts.certificates, 0);
+});
+
+test("notice and document routes through the API", async () => {
+  const owner = await H.signIn();
+  const post = (reg, body) => H.estate("item", { method: "POST", query: { reg }, body, cookie: owner }).then((r) => {
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body.record;
+  });
+  const p = await post("properties", { name: "Route Cottage", kind: "dwelling" });
+  const t = await post("tenancies", { property: p.id, tenant: "Route Tenant", tenancyType: "periodic", status: "current", rent: 120000, startDate: "2024-01-01", rentTrackedFrom: "2024-01-01" });
+  const s13 = await H.estate("notice", { query: { tenancy: t.id, type: "section13", newRent: "126000" }, cookie: owner });
+  assert.equal(s13.status, 200, JSON.stringify(s13.body));
+  assert.equal(s13.body.type, "section13");
+  assert.ok(s13.body.earliestStart > todayIso());
+  const bad = await H.estate("notice", { query: { tenancy: t.id, type: "nope" }, cookie: owner });
+  assert.equal(bad.status, 400);
+  const bad2 = await H.estate("item", { method: "POST", query: { reg: "properties" }, body: { name: "Opted House", kind: "dwelling", optionToTax: true, optedOn: "2026-01-01" }, cookie: owner });
+  assert.equal(bad2.status, 400);
+  const docs = await H.estate("documentcheck", { query: { property: p.id }, cookie: owner });
+  assert.equal(docs.status, 200);
+  assert.equal(docs.body.properties.length, 1);
+  assert.equal(docs.body.tenancies[0].tenant, "Route Tenant");
+});

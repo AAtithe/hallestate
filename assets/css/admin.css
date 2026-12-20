@@ -95,7 +95,7 @@ tfoot td { font-weight: 600; border-top: 2px solid var(--line); }
 .pill.delivered, .pill.fulfilled { background: #dcebdc; color: var(--good); }
 .pill.declined, .pill.cancelled, .pill.refunded { background: #eee; color: #777; }
 .owed { color: var(--bad); font-weight: 600; }
-.pill.overdue { background: #fbeceb; color: var(--bad); }
+.pill.overdue, .pill.owed { background: #fbeceb; color: var(--bad); }
 
 .alert-box { border-left: 4px solid var(--bad); background: #fbeceb; padding: 10px 14px; margin: 0 0 14px; border-radius: 3px; }
 .info-box { border-left: 4px solid var(--warn); background: #fbf3e2; padding: 10px 14px; margin: 0 0 14px; border-radius: 3px; }
@@ -112,6 +112,9 @@ dl.facts dd { margin: 0; white-space: pre-wrap; }
 
 .tabs { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
 .tabs a { padding: 6px 12px; border: 1px solid var(--line); border-radius: 3px; text-decoration: none; background: var(--white); font-size: .9rem; }
+.tab-groups { margin-bottom: 16px; }
+.tab-groups .tabs { margin-bottom: 6px; align-items: center; }
+.tabs__label { width: 96px; font-size: .72rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--stone); }
 .tabs a[aria-current] { background: var(--estate); color: var(--white); border-color: var(--estate); }
 
 .login { max-width: 380px; margin: 8vh auto; }

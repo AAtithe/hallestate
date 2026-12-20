@@ -10,6 +10,7 @@
 // lettings events for the compliance calendar.
 
 const core = require("./core");
+const notices = require("./notices");
 
 // --------------------------------------------------------------------------
 // Options
@@ -53,7 +54,15 @@ const FREQUENCIES = [
 const PERIOD_MONTHS = { monthly: 1, quarterly: 3, "half-yearly": 6, yearly: 12 };
 
 // The Renters' Rights Act 2025 abolished fixed-term ASTs and section 21 in England from this date.
-const RRA_START = "2026-05-01";
+const RRA_START = notices.RRA_START;
+
+// VAT standard rate, used for rent on property opted to tax.
+const VAT_RATE = 0.2;
+
+const OPTION_HELP =
+  "Commercial property rent is exempt from VAT unless the landlord has opted to tax (VAT Act 1994 Schedule 10). " +
+  "An option covers the whole building or piece of land and lasts 20 years. HMRC must be notified within 30 days on form VAT1614A. " +
+  "Dwellings cannot be opted.";
 
 // --------------------------------------------------------------------------
 // Small helpers
@@ -100,17 +109,24 @@ function byId(list) {
 // £1,000 a year quarterly is £250, £250, £250, £250; £100 monthly rounds
 // pennies so the twelve add up to £100.
 function rentPosition(t, receipts, today) {
+  return rentDetail(t, receipts, today).position;
+}
+
+// The rent position with the periods due and receipts counted this rent year,
+// for statements and arrears letters.
+function rentDetail(t, receipts, today) {
   const rent = Number(t.rent) || 0;
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
   const perYear = 12 / months;
   const anchor = t.startDate || `${today.slice(0, 4)}-01-01`;
   const empty = { rentYearStart: null, periodsDue: 0, rentDueToDate: 0, receivedToDate: 0, arrears: 0, credit: 0, arrearsSince: null, nextRentDue: null };
-  if (!rent) return empty;
+  const none = (position) => ({ position, dues: [], receipts: [] });
+  if (!rent) return none(empty);
   // Arrears only count from the date receipts are recorded here. Before that
   // the register has no evidence either way, so it says nothing.
   const trackedFrom = t.rentTrackedFrom || null;
-  if (!trackedFrom) return { ...empty, tracked: false };
-  if (anchor > today) return { ...empty, nextRentDue: t.endDate && anchor >= t.endDate ? null : anchor };
+  if (!trackedFrom) return none({ ...empty, tracked: false });
+  if (anchor > today) return none({ ...empty, nextRentDue: t.endDate && anchor >= t.endDate ? null : anchor });
 
   // Latest anniversary of the anchor on or before today.
   let years = Number(today.slice(0, 4)) - Number(anchor.slice(0, 4));
@@ -132,9 +148,10 @@ function rentPosition(t, receipts, today) {
     if (k < perYear && d >= trackedFrom) dues.push({ date: d, amount: periodRent(k) });
   }
 
-  const receivedToDate = receipts
+  const counted = receipts
     .filter((r) => !r.archived && r.tenancy === t.id && r.date >= yearStart && r.date >= trackedFrom && r.date <= today)
-    .reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const receivedToDate = counted.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
   const rentDueToDate = dues.reduce((sum, d) => sum + d.amount, 0);
 
   // Apply what was received to the oldest periods first.
@@ -149,15 +166,19 @@ function rentPosition(t, receipts, today) {
   }
 
   return {
-    tracked: true,
-    rentYearStart: yearStart,
-    periodsDue: dues.length,
-    rentDueToDate,
-    receivedToDate,
-    arrears: Math.max(0, rentDueToDate - receivedToDate),
-    credit: Math.max(0, receivedToDate - rentDueToDate),
-    arrearsSince,
-    nextRentDue,
+    position: {
+      tracked: true,
+      rentYearStart: yearStart,
+      periodsDue: dues.length,
+      rentDueToDate,
+      receivedToDate,
+      arrears: Math.max(0, rentDueToDate - receivedToDate),
+      credit: Math.max(0, receivedToDate - rentDueToDate),
+      arrearsSince,
+      nextRentDue,
+    },
+    dues,
+    receipts: counted,
   };
 }
 
@@ -178,6 +199,9 @@ async function deriveTenancy(t, ctx) {
   const pos = rentPosition(t, await ctx.load("rentReceipts"), today);
   const live = isLive(t, today);
   const warnings = [];
+  const property = (await ctx.load("properties")).find((p) => p.id === t.property);
+  const vatWarning = tenancyVatWarning(t, property);
+  if (vatWarning) warnings.push(vatWarning);
 
   if (live && t.tenancyType !== "family-use" && !t.rent) warnings.push("No rent recorded for a current tenancy. Add the yearly rent, or mark it family use if no rent is paid.");
   if (live && t.reviewDate && t.reviewDate < today) warnings.push(`The rent review date (${t.reviewDate}) has passed. Review the rent or set the next review date.`);
@@ -219,6 +243,51 @@ async function deriveTenancy(t, ctx) {
   return { ...pos, live, _warnings: warnings, _flag: flags.join(", ") || undefined };
 }
 
+// VAT on rent should follow the property's option to tax. A dwelling can never
+// be opted, so VAT on a dwelling's rent is always a mistake worth checking.
+function tenancyVatWarning(t, property) {
+  if (!property) return null;
+  if (property.kind === "dwelling" && t.vatOnRent) {
+    return "VAT is marked on the rent, but rent on a dwelling is exempt and a dwelling cannot be opted to tax. Check with the tax adviser.";
+  }
+  if (property.kind === "dwelling") return null;
+  if (Boolean(t.vatOnRent) !== Boolean(property.optionToTax)) {
+    return property.optionToTax
+      ? "The property is opted to tax, but VAT is not marked on this rent. Rent on opted property normally carries VAT. Check with the tax adviser."
+      : "VAT is marked on this rent, but the property is not recorded as opted to tax. Without an option the rent is normally exempt. Check with the tax adviser.";
+  }
+  return null;
+}
+
+// Rules on the property record that core.create and core.update apply.
+function validateProperty(p) {
+  const hasLat = p.lat !== null && p.lat !== undefined;
+  const hasLng = p.lng !== null && p.lng !== undefined;
+  if (hasLat !== hasLng) core.fail("Enter both latitude and longitude, or neither.");
+  if (Array.isArray(p.boundary) && p.boundary.length) {
+    p.boundary = p.boundary.map((line, i) => {
+      const m = String(line).match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (!m || Math.abs(Number(m[1])) > 90 || Math.abs(Number(m[2])) > 180) core.fail(`Boundary line ${i + 1} is not a "lat,lng" point.`);
+      return `${Number(m[1])},${Number(m[2])}`;
+    });
+    if (p.boundary.length < 3) core.fail("A boundary needs at least three points.");
+  }
+  if (p.optionToTax && p.kind === "dwelling") core.fail("A dwelling cannot be opted to tax. Rent on a dwelling is exempt from VAT.");
+  if (p.optionToTax && !p.optedOn) core.fail("Enter the date the option to tax was made.");
+}
+
+function propertyVatWarnings(p, today) {
+  const out = [];
+  if (!p.optionToTax) return out;
+  if (p.optedOn && p.optedOn <= today && today < core.addMonthsExact(p.optedOn, 3)) {
+    out.push(`The option to tax was made on ${p.optedOn}, less than three months ago. An option can be revoked in its first six months only in limited cases. Check with the tax adviser before relying on it or changing it.`);
+  }
+  if (!p.hmrcNotified) {
+    out.push("No date is recorded for telling HMRC about the option to tax. HMRC must be notified within 30 days on form VAT1614A. Check with the tax adviser and record the date.");
+  }
+  return out;
+}
+
 // The live tenancies of one property, newest first.
 function liveTenancies(propertyId, tenancies, today) {
   return tenancies
@@ -236,7 +305,7 @@ async function deriveProperty(p, ctx) {
   const live = liveTenancies(p.id, tenancies, ctx.today);
   const occ = occupancy(p, live);
   const annualRent = live.reduce((s, t) => s + (Number(t.rent) || 0), 0);
-  const warnings = [];
+  const warnings = propertyVatWarnings(p, ctx.today);
   if (occ === "Vacant") {
     const last = tenancies.filter((t) => t.property === p.id && t.rent).sort((a, b) => String(b.endDate || "").localeCompare(String(a.endDate || "")))[0];
     const worth = p.marketRent || (last && last.rent);
@@ -281,7 +350,15 @@ const properties = {
     { key: "valuationDate", label: "Valuation date", type: "date", group: "Value and title" },
     { key: "marketRent", label: "Market rent a year", type: "money", group: "Value and title", help: "Used to show rent lost while a dwelling stands empty." },
     { key: "conditionallyExempt", label: "Conditionally exempt (heritage)", type: "bool", group: "Value and title", help: "Under a heritage undertaking for inheritance tax." },
+    { key: "lat", label: "Latitude", type: "number", min: -90, max: 90, group: "Location", placeholder: "54.2546" },
+    { key: "lng", label: "Longitude", type: "number", min: -180, max: 180, group: "Location", placeholder: "-2.8722" },
+    { key: "locationApprox", label: "Location is approximate", type: "bool", group: "Location", help: "The pin is near the property, not on it." },
+    { key: "boundary", label: "Boundary", type: "list", max: 40, group: "Location", help: "One lat,lng point per line, for fields and woodland" },
+    { key: "optionToTax", label: "Opted to tax", type: "bool", group: "VAT", help: OPTION_HELP },
+    { key: "optedOn", label: "Option made on", type: "date", group: "VAT" },
+    { key: "hmrcNotified", label: "HMRC notified on", type: "date", group: "VAT", help: "The date form VAT1614A was sent. It must be within 30 days of the option." },
     { key: "insuranceRef", label: "Insurance reference", type: "text", group: "Records" },
+    { key: "documentsFolder", label: "Documents folder", type: "url", group: "Records", help: "The SharePoint folder for this property's leases, certificates and photos. One folder per property." },
     { key: "toConfirm", label: "To confirm", type: "bool", group: "Records", help: "Loaded from an old document; someone still has to check it." },
     { key: "remarks", label: "Notes", type: "textarea", group: "Records" },
     { key: "occupancy", label: "Occupancy", type: "text", computed: true },
@@ -289,6 +366,7 @@ const properties = {
     { key: "annualRent", label: "Rent a year", type: "money", computed: true },
   ],
   derive: deriveProperty,
+  validate: validateProperty,
 };
 
 const tenancies = {
@@ -309,6 +387,8 @@ const tenancies = {
     { key: "rentFrequency", label: "Paid", type: "select", options: FREQUENCIES, default: "monthly", group: "Rent", help: "Rent is due in advance on each period date from the start date." },
     { key: "rentTrackedFrom", label: "Receipts recorded from", type: "date", group: "Rent", help: "The first date the estate records rent received here. Arrears are only worked out from this date, so the register never reports rent as unpaid just because older receipts were never entered. Leave blank until receipts are being recorded." },
     { key: "marketRent", label: "Market rent a year", type: "money", group: "Rent" },
+    { key: "vatOnRent", label: "VAT on rent", type: "bool", group: "Rent", help: "Charge VAT on this rent. Follows the property's option to tax; dwellings never carry VAT." },
+    { key: "lastIncrease", label: "Last rent increase", type: "date", group: "Rent", help: "The date the last increase took effect. A section 13 increase cannot start within 52 weeks of it." },
     { key: "registeredRent", label: "Registered fair rent a year", type: "money", group: "Rent", help: "Regulated tenancies only: the fair rent registered by the Rent Officer." },
     { key: "depositAmount", label: "Deposit", type: "money", group: "Rent" },
     { key: "depositScheme", label: "Deposit scheme", type: "text", group: "Rent", help: "Scheme and reference. Must be protected within 30 days." },
@@ -319,6 +399,7 @@ const tenancies = {
     { key: "noticeGiven", label: "Notice given", type: "date", group: "Dates" },
     { key: "toConfirm", label: "To confirm", type: "bool", group: "Records", help: "Loaded from an old document; someone still has to check it." },
     { key: "source", label: "Source", type: "text", group: "Records", placeholder: "Lease, email, rent roll" },
+    { key: "leaseUrl", label: "Lease document", type: "url", group: "Records", help: "Link to the signed lease or tenancy agreement." },
     { key: "disputeNote", label: "Dispute", type: "textarea", group: "Records" },
     { key: "arrears", label: "Arrears", type: "money", computed: true },
     { key: "nextRentDue", label: "Next rent due", type: "date", computed: true },
@@ -358,6 +439,8 @@ async function rentRoll(ctx, filters = {}) {
     if (filters.kind && p.kind !== filters.kind) continue;
     if (filters.type && t.tenancyType !== filters.type) continue;
     const pos = rentPosition(t, receipts, ctx.today);
+    const rent = Number(t.rent) || 0;
+    const vat = t.vatOnRent ? Math.round(rent * VAT_RATE) : 0;
     rows.push({
       id: t.id,
       tenant: t.tenant,
@@ -367,7 +450,10 @@ async function rentRoll(ctx, filters = {}) {
       tenancyType: t.tenancyType || null,
       typeLabel: typeLabel(t.tenancyType),
       status: t.status || null,
-      rent: Number(t.rent) || 0,
+      rent,
+      vatOnRent: Boolean(t.vatOnRent),
+      vat,
+      gross: rent + vat,
       rentFrequency: t.rentFrequency || null,
       staffHousing: Boolean(t.staffHousing),
       reviewDate: t.reviewDate || null,
@@ -383,7 +469,16 @@ async function rentRoll(ctx, filters = {}) {
   rows.sort((a, b) => a.propertyName.localeCompare(b.propertyName, "en", { numeric: true }) || String(a.tenant).localeCompare(String(b.tenant)));
 
   const sum = (list, k) => list.reduce((s, r) => s + r[k], 0);
-  const totals = { count: rows.length, rent: sum(rows, "rent"), due: sum(rows, "rentDueToDate"), received: sum(rows, "receivedToDate"), arrears: sum(rows, "arrears") };
+  const totals = {
+    count: rows.length,
+    rent: sum(rows, "rent"),
+    net: sum(rows, "rent"),
+    vat: sum(rows, "vat"),
+    gross: sum(rows, "gross"),
+    due: sum(rows, "rentDueToDate"),
+    received: sum(rows, "receivedToDate"),
+    arrears: sum(rows, "arrears"),
+  };
   const types = new Map();
   for (const r of rows) {
     const key = r.tenancyType || "none";
@@ -394,21 +489,84 @@ async function rentRoll(ctx, filters = {}) {
     g.arrears += r.arrears;
   }
   const byType = [...types.values()].sort((a, b) => b.rent - a.rent);
-  return { today: ctx.today, rows, totals, byType };
+  return { today: ctx.today, vatRate: VAT_RATE, rows, totals, byType };
 }
 
 function rollCsv(roll) {
-  const header = ["tenancy", "property", "kind", "tenant", "type", "status", "rent_a_year", "frequency", "due_to_date", "received_to_date", "arrears", "arrears_since", "next_rent_due", "review_date", "end_date", "staff_housing", "to_confirm"];
+  const header = ["tenancy", "property", "kind", "tenant", "type", "status", "rent_a_year", "frequency", "due_to_date", "received_to_date", "arrears", "arrears_since", "next_rent_due", "review_date", "end_date", "staff_housing", "to_confirm", "vat_a_year", "gross_a_year"];
   const pounds = (p) => (p / 100).toFixed(2);
   const rows = roll.rows.map((r) => [
     r.id, r.propertyName, r.kind, r.tenant, r.typeLabel, r.status, pounds(r.rent), r.rentFrequency, pounds(r.rentDueToDate), pounds(r.receivedToDate),
     pounds(r.arrears), r.arrearsSince, r.nextRentDue, r.reviewDate, r.endDate, r.staffHousing ? "yes" : "no", r.toConfirm ? "yes" : "no",
+    pounds(r.vat), pounds(r.gross),
   ]);
-  rows.push(["", "Total", "", "", "", "", pounds(roll.totals.rent), "", pounds(roll.totals.due), pounds(roll.totals.received), pounds(roll.totals.arrears)]);
+  rows.push(["", "Total", "", "", "", "", pounds(roll.totals.rent), "", pounds(roll.totals.due), pounds(roll.totals.received), pounds(roll.totals.arrears), "", "", "", "", "", "", pounds(roll.totals.vat), pounds(roll.totals.gross)]);
   return [header, ...rows].map((row) => row.map(core.csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
+// --------------------------------------------------------------------------
+// Notices and letters
+// --------------------------------------------------------------------------
+
+const NOTICE_TYPES = ["section13", "statement", "arrears"];
+
+// /api/estate?r=notice&tenancy=TN-..&type=section13&newRent=960000&startDate=..&served=..
+async function notice(q, ctx) {
+  const type = String(q.type || "");
+  if (!NOTICE_TYPES.includes(type)) core.fail("Choose a notice: section13, statement or arrears.");
+  const [tens, props, receipts] = await Promise.all([ctx.load("tenancies"), ctx.load("properties"), ctx.load("rentReceipts")]);
+  const t = tens.find((x) => x.id === String(q.tenancy || ""));
+  if (!t) core.fail("Tenancy not found.");
+  const property = props.find((p) => p.id === t.property) || null;
+  const base = { tenancy: t, property, today: ctx.today };
+  if (type === "section13") {
+    return notices.section13({ ...base, newRent: q.newRent, startDate: q.startDate || null, served: q.served || null });
+  }
+  const detail = rentDetail(t, receipts, ctx.today);
+  return type === "statement" ? notices.statement({ ...base, detail }) : notices.arrears({ ...base, detail });
+}
+
+// --------------------------------------------------------------------------
+// Documents
+// --------------------------------------------------------------------------
+
+// Records with no document linked: properties without a SharePoint folder,
+// certificates without a copy, current tenancies without the lease.
+// ?property=PR-.. narrows it to one property.
+async function documentCheck(ctx, propertyId) {
+  const [props, tens] = await Promise.all([ctx.load("properties"), ctx.load("tenancies")]);
+  const names = new Map(props.map((p) => [p.id, p.name]));
+  const mine = (id) => !propertyId || id === propertyId;
+  const properties = props
+    .filter((p) => !p.archived && !p.documentsFolder && mine(p.id))
+    .map((p) => ({ id: p.id, name: p.name, kind: p.kind || null }))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name), "en", { numeric: true }));
+  const tenancies = tens
+    .filter((t) => isLive(t, ctx.today) && !t.leaseUrl && mine(t.property))
+    .map((t) => ({ id: t.id, tenant: t.tenant, property: t.property, propertyName: names.get(t.property) || t.property, tenancyType: t.tenancyType || null }))
+    .sort((a, b) => String(a.propertyName).localeCompare(String(b.propertyName), "en", { numeric: true }));
+  let certificates = null;
+  const certReg = ctx.registers && ctx.registers.certificates;
+  if (certReg) {
+    certificates = (await ctx.load("certificates"))
+      .filter((c) => !c.archived && !c.documentUrl && mine(c.property))
+      .map((c) => ({ id: c.id, title: titled(certReg, c), certType: c.certType || null, property: c.property, propertyName: names.get(c.property) || c.property, expires: c.expires || null }))
+      .sort((a, b) => String(a.propertyName).localeCompare(String(b.propertyName), "en", { numeric: true }));
+  }
+  return {
+    property: propertyId || null,
+    properties,
+    certificates,
+    tenancies,
+    counts: { properties: properties.length, certificates: certificates ? certificates.length : 0, tenancies: tenancies.length },
+  };
+}
+
 const routes = {
+  "GET notice": async ({ q, ctx }) => notice(q, ctx),
+
+  "GET documentcheck": async ({ q, ctx }) => documentCheck(ctx, q.property ? String(q.property) : null),
+
   // /api/estate?r=rentroll&kind=dwelling&type=ast
   "GET rentroll": async ({ q, ctx }) => rentRoll(ctx, { kind: q.kind, type: q.type }),
 
@@ -530,7 +688,11 @@ module.exports = {
   related,
   // For tests and other modules.
   rentPosition,
+  rentDetail,
   isLive,
+  documentCheck,
+  notice,
+  VAT_RATE,
   rentRoll,
   TENANCY_TYPES,
 };

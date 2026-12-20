@@ -11,7 +11,10 @@ const auth = require("./_lib/auth");
 const settings = require("./_lib/settings");
 const R = require("./_lib/records");
 const { notifyCustomer } = require("./_lib/notify");
-const { isEmailConfigured, isValidEmail } = require("./_lib/email");
+const { isEmailConfigured, isValidEmail, sendEmail } = require("./_lib/email");
+const totp = require("./_lib/totp");
+const backup = require("./_lib/backup");
+const crypto = require("crypto");
 const { tooMany } = require("./_lib/limit");
 const { today } = require("../assets/js/stays");
 
@@ -85,14 +88,79 @@ function requireOwner(user) {
   if (user.role !== "owner") deny(403, "Only the owner can do that.");
 }
 
+// The person as the browser sees them, with their two-step state.
+async function describeUser(user, setupRequired) {
+  if (!user) return null;
+  return { ...auth.publicUser(user), mfaOn: auth.mfaOn(await auth.getMfa(user)), mfaSetupRequired: Boolean(setupRequired) };
+}
+
+async function signedIn(req, res, user, how) {
+  auth.startSession(req, res, user);
+  await audit(user, "signed in", null, how);
+  const sec = await auth.securitySettings();
+  const mfaOn = auth.mfaOn(await auth.getMfa(user));
+  return { user: await describeUser(user, sec.requireMfa === true && !mfaOn) };
+}
+
+// A wrong code counts against the person (in the store) and the address (in
+// memory), so neither guessing from many places nor at one person works.
+async function secondFactor(req, user, code) {
+  if (tooMany(req, "mfa", 10, 15 * 60 * 1000)) deny(429, "Too many attempts. Please wait a few minutes.");
+  if (await auth.mfaLocked(user.id)) deny(429, "Too many wrong codes. Please wait 15 minutes and try again.");
+  const how = await auth.checkSecondFactor(user, code);
+  if (!how) {
+    await auth.noteMfaFail(user.id);
+    deny(400, "That code is not right. Codes change every 30 seconds.");
+  }
+  await auth.clearMfaFails(user.id);
+  return how;
+}
+
+const PENDING_MINUTES = 15;
+const RESET_MINUTES = 30;
+const RESET_MESSAGE = "If that email has an account here, we have sent it a link to set a new password. The link works for 30 minutes.";
+
+function sha256(text) {
+  return crypto.createHash("sha256").update(String(text)).digest("hex");
+}
+
+// Reset links go to the estate's own address, never to whatever Host header a
+// request carried, so a forged request cannot point the link elsewhere.
+function siteUrl(req) {
+  const fixed = process.env.ESTATE_ADMIN_URL || process.env.ESTATE_SITE_URL;
+  if (fixed) return fixed.replace(/\/+$/, "");
+  const host = String(req.headers.host || "");
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return `http://${host}`;
+  return "https://witherslackestate.co.uk";
+}
+
+async function pendingResets() {
+  const now = Date.now();
+  const all = (await store.getDoc("password-resets")) || {};
+  // Expired links are dropped whenever the list is touched.
+  return Object.fromEntries(Object.entries(all).filter(([, v]) => v && v.exp > now));
+}
+
+function cronAllowed(req) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return false;
+  const given = Buffer.from(String(req.headers.authorization || ""));
+  const want = Buffer.from(`Bearer ${secret}`);
+  return given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+
+function stamp(now = new Date()) {
+  return now.toISOString().slice(11, 19).replace(/:/g, "");
+}
+
 // --------------------------------------------------------------------------
 // Routes
 // --------------------------------------------------------------------------
 
 const routes = {
-  "GET session": async (req, res, user) => ({
-    user: auth.publicUser(user),
-    ready: { database: isStoreConfigured(), signIn: auth.isAuthConfigured(), email: isEmailConfigured(), databaseKind: store.kind },
+  "GET session": async (req, res, user, state) => ({
+    user: user ? await describeUser(user, state && state.setupRequired) : null,
+    ready: { database: isStoreConfigured(), signIn: auth.isAuthConfigured(), email: isEmailConfigured(), databaseKind: store.kind, backups: backup.isBlobConfigured() },
   }),
 
   "POST login": async (req, res) => {
@@ -105,9 +173,208 @@ const routes = {
     dummyHash = dummyHash || auth.hashPassword("not-a-real-password");
     const ok = auth.verifyPassword(String(b.password || ""), user ? user.passwordHash : dummyHash);
     if (!user || !ok || !user.active) deny(401, "That email and password don't match.");
-    auth.startSession(req, res, user);
-    if (isStoreConfigured()) await audit(user, "signed in");
-    return { user: auth.publicUser(user) };
+    // With two-step on, the password only earns a five-minute ticket; the
+    // session starts once the code is right.
+    if (auth.mfaOn(await auth.getMfa(user))) return { mfa: true, ticket: auth.mfaTicket(user) };
+    return signedIn(req, res, user);
+  },
+
+  "POST mfa": async (req, res) => {
+    if (!auth.isAuthConfigured()) deny(503, "Sign-in is not set up yet.");
+    const b = body(req);
+    const user = await auth.userFromTicket(b.ticket);
+    if (!user) deny(401, "That took too long. Please sign in again.");
+    const how = await secondFactor(req, user, b.code);
+    return signedIn(req, res, user, how === "recovery" ? "with a recovery code" : "with two-step code");
+  },
+
+  "POST mfabegin": async (req, res, user) => {
+    const mfa = await auth.getMfa(user);
+    if (auth.mfaOn(mfa)) deny(400, "Two-step sign-in is already on.");
+    const secret = totp.newSecret();
+    await auth.saveMfa(user, { pendingSecret: secret, pendingAt: Date.now() });
+    return { secret, grouped: totp.groupSecret(secret), uri: totp.otpauthUri(secret, user.email) };
+  },
+
+  "POST mfaenable": async (req, res, user) => {
+    const mfa = await auth.getMfa(user);
+    if (auth.mfaOn(mfa)) deny(400, "Two-step sign-in is already on.");
+    if (!mfa.pendingSecret || Date.now() - mfa.pendingAt > PENDING_MINUTES * 60 * 1000) deny(400, "Please start again: the key has expired.");
+    if (tooMany(req, "mfa", 10, 15 * 60 * 1000)) deny(429, "Too many attempts. Please wait a few minutes.");
+    const step = totp.verify(mfa.pendingSecret, body(req).code);
+    if (step === null) deny(400, "That code is not right. Check the time on your phone is set automatically.");
+    const rc = auth.newRecoveryCodes();
+    await auth.saveMfa(user, { enabled: true, secret: mfa.pendingSecret, lastStep: step, recovery: rc.hashes, enabledAt: new Date().toISOString() });
+    await audit(user, "turned on two-step sign-in");
+    return { recoveryCodes: rc.codes, user: await describeUser(user, false) };
+  },
+
+  "POST mfadisable": async (req, res, user) => {
+    if ((await auth.securitySettings()).requireMfa === true) deny(400, "Two-step sign-in is required for everyone, so it cannot be turned off.");
+    await secondFactor(req, user, body(req).code);
+    await auth.saveMfa(user, {});
+    await audit(user, "turned off two-step sign-in");
+    return { user: await describeUser(user, false) };
+  },
+
+  "POST mfacodes": async (req, res, user) => {
+    await secondFactor(req, user, body(req).code);
+    const rc = auth.newRecoveryCodes();
+    await auth.saveMfa(user, { ...(await auth.getMfa(user)), recovery: rc.hashes });
+    await audit(user, "made new recovery codes");
+    return { recoveryCodes: rc.codes };
+  },
+
+  "GET mfastatus": async (req, res, user) => {
+    const mfa = await auth.getMfa(user);
+    return { on: auth.mfaOn(mfa), recoveryLeft: (mfa.recovery || []).length, since: mfa.enabledAt || null, required: (await auth.securitySettings()).requireMfa === true };
+  },
+
+  "POST mfareset": async (req, res, user) => {
+    requireOwner(user);
+    const id = String(query(req).id || "");
+    if (id === user.id || id === "owner") deny(400, "Use your own Account screen for your own two-step sign-in.");
+    const existing = await store.get("users", id);
+    if (!existing) deny(404, "User not found.");
+    // Signs them out too, so they set it up again at their next sign-in.
+    await store.put("users", { ...existing, mfa: {}, sessionVersion: (existing.sessionVersion || 0) + 1 });
+    await auth.clearMfaFails(id);
+    await audit(user, "reset two-step sign-in", existing.email);
+    return { ok: true };
+  },
+
+  "GET security": async (req, res, user) => {
+    requireOwner(user);
+    return auth.securitySettings();
+  },
+
+  "PUT security": async (req, res, user) => {
+    requireOwner(user);
+    const requireMfa = body(req).requireMfa === true;
+    if (requireMfa && !auth.mfaOn(await auth.getMfa(user))) deny(400, "Turn on two-step sign-in for yourself first.");
+    const next = { ...(await auth.securitySettings()), requireMfa };
+    await store.setDoc("settings:security", next);
+    await audit(user, requireMfa ? "required two-step sign-in for everyone" : "stopped requiring two-step sign-in");
+    return next;
+  },
+
+  "POST resetrequest": async (req) => {
+    if (tooMany(req, "reset", 5, 15 * 60 * 1000)) deny(429, "Too many attempts. Please wait a few minutes.");
+    const email = auth.normaliseEmail(body(req).email);
+    const user = isValidEmail(email) ? await auth.findUserByEmail(email) : null;
+    // The owner's password lives in Vercel (npm run hash-password), so no link
+    // is sent for it. The answer is the same either way, so it reveals nothing.
+    if (user && user.active && !user.fromEnv) {
+      const token = crypto.randomBytes(32).toString("base64url");
+      const resets = await pendingResets();
+      resets[sha256(token)] = { userId: user.id, exp: Date.now() + RESET_MINUTES * 60 * 1000 };
+      await store.setDoc("password-resets", resets);
+      const link = `${siteUrl(req)}/admin/#/reset/${token}`;
+      try {
+        if (!isEmailConfigured()) throw new Error("RESEND_API_KEY is not set");
+        await sendEmail({
+          to: user.email,
+          from: process.env.ESTATE_FROM_EMAIL || process.env.RESEND_FROM_EMAIL || undefined,
+          subject: "Set a new password for the estate backend",
+          text: `Hello ${user.name || ""},\n\nSomeone asked to set a new password for your Witherslack Hall Estate sign-in. If it was you, open this link within 30 minutes:\n\n${link}\n\nIt works once. If you did not ask, ignore this email and your password stays as it is.\n`,
+        });
+        await audit(user, "asked for a password reset link");
+      } catch (err) {
+        console.error("Password reset email failed", err.message);
+      }
+    }
+    return { ok: true, message: RESET_MESSAGE };
+  },
+
+  "POST resetpassword": async (req, res) => {
+    if (tooMany(req, "resetpassword", 10, 15 * 60 * 1000)) deny(429, "Too many attempts. Please wait a few minutes.");
+    const b = body(req);
+    const key = sha256(String(b.token || ""));
+    const resets = await pendingResets();
+    const entry = resets[key];
+    if (!entry || typeof b.token !== "string" || !b.token) deny(400, "That link has expired or has been used. Please ask for a new one.");
+    checkPassword(b.password);
+    // Struck off before the password changes, so a link can never work twice.
+    delete resets[key];
+    await store.setDoc("password-resets", resets);
+    const user = await store.get("users", entry.userId);
+    if (!user || !user.active) deny(400, "That link has expired or has been used. Please ask for a new one.");
+    await store.put("users", { ...user, passwordHash: auth.hashPassword(b.password), sessionVersion: (user.sessionVersion || 0) + 1 });
+    await audit(user, "set a new password from an email link");
+    return { ok: true };
+  },
+
+  // Vercel Cron, nightly. Allowed only with the cron secret, never a session.
+  "GET backup": async (req, res) => {
+    if (!cronAllowed(req)) deny(401, "Not allowed.");
+    if (!isStoreConfigured()) deny(503, "The estate database is not connected yet.");
+    try {
+      return await backup.nightly();
+    } catch (err) {
+      console.error("Backup failed", err.message);
+      deny(500, `Backup failed: ${err.message}`);
+    }
+    return undefined;
+  },
+
+  "GET backupdownload": async (req, res, user) => {
+    requireOwner(user);
+    const snap = await backup.snapshot();
+    const name = `estate-backup-${today()}.json`;
+    await audit(user, "downloaded a backup", null, name);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${name}"`);
+    res.status(200).end(JSON.stringify(snap, null, 1));
+    return undefined;
+  },
+
+  "GET backups": async (req, res, user) => {
+    requireOwner(user);
+    if (!backup.isBlobConfigured()) {
+      return { configured: false, keepDays: backup.KEEP_DAYS, backups: [], missing: [!process.env.BLOB_READ_WRITE_TOKEN && "BLOB_READ_WRITE_TOKEN", !(process.env.BACKUP_KEY && process.env.BACKUP_KEY.length >= 16) && "BACKUP_KEY", !process.env.CRON_SECRET && "CRON_SECRET"].filter(Boolean) };
+    }
+    try {
+      return { configured: true, keepDays: backup.KEEP_DAYS, backups: await backup.listBackups() };
+    } catch (err) {
+      deny(502, `Could not list the backups: ${err.message}`);
+    }
+    return undefined;
+  },
+
+  "POST restore": async (req, res, user) => {
+    requireOwner(user);
+    const b = body(req);
+    if (b.confirm !== "RESTORE") deny(400, "Type RESTORE to confirm.");
+    let snap;
+    let from;
+    try {
+      if (b.pathname) {
+        snap = await backup.loadFromBlob(String(b.pathname));
+        from = String(b.pathname);
+      } else {
+        snap = backup.open(b.snapshot);
+        from = "an uploaded file";
+      }
+    } catch (err) {
+      deny(400, err.message);
+    }
+    try {
+      require("./_lib/store").checkSnapshot(snap);
+    } catch (err) {
+      deny(400, err.message);
+    }
+    // A copy of things as they are now, in case the restore was a mistake.
+    let safety = null;
+    if (backup.isBlobConfigured()) {
+      try {
+        safety = (await backup.saveToBlob(null, { suffix: `before-restore-${stamp()}` })).pathname;
+      } catch (err) {
+        deny(502, `Could not take a safety copy first, so nothing was changed: ${err.message}`);
+      }
+    }
+    const counts = await store.restore(snap);
+    await audit(user, "restored a backup", null, `${from}, taken ${snap.takenAt || "at an unknown time"}; ${counts.records} records${safety ? `; safety copy ${safety}` : ""}`);
+    return { ok: true, counts, safety };
   },
 
   "POST logout": async (req, res) => {
@@ -294,8 +561,10 @@ const routes = {
   "GET users": async (req, res, user) => {
     requireOwner(user);
     const users = await store.list("users");
-    const owner = auth.findUserById("owner");
-    return { users: [await owner, ...users].filter(Boolean).map(auth.publicUser) };
+    const owner = await auth.findUserById("owner");
+    const out = users.map(auth.publicUser);
+    if (owner) out.unshift({ ...auth.publicUser(owner), mfaOn: auth.mfaOn(await auth.getMfa(owner)) });
+    return { users: out };
   },
 
   "POST users": async (req, res, user) => {
@@ -358,7 +627,10 @@ function cleanBusinesses(list) {
   return (Array.isArray(list) ? list : []).filter((b) => auth.BUSINESSES.includes(b));
 }
 
-const OPEN = new Set(["GET session", "POST login", "POST logout"]);
+// Routes that need no session (each checks what it needs itself).
+const OPEN = new Set(["GET session", "POST login", "POST logout", "POST mfa", "POST resetrequest", "POST resetpassword", "GET backup"]);
+// All someone may do while they still have to set up two-step sign-in.
+const SETUP_ONLY = new Set(["GET session", "POST logout", "POST mfabegin", "POST mfaenable"]);
 
 module.exports = async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -370,15 +642,19 @@ module.exports = async (req, res) => {
     // A header other sites' forms and links cannot send: stops cross-site changes.
     if (req.method !== "GET" && req.headers["x-estate-admin"] !== "1") deny(403, "Missing admin header.");
     let user = null;
+    let state = null;
+    if (["POST mfa", "POST resetrequest", "POST resetpassword"].includes(route) && !isStoreConfigured()) deny(503, "The estate database is not connected yet.");
     if (route === "GET session" || !OPEN.has(route)) {
       if (!isStoreConfigured()) {
-        if (route === "GET session") return res.status(200).json(await handler(req, res, null));
+        if (route === "GET session") return res.status(200).json(await handler(req, res, null, null));
         deny(503, "The estate database is not connected yet.");
       }
-      user = auth.isAuthConfigured() ? await auth.currentUser(req) : null;
+      state = auth.isAuthConfigured() ? await auth.sessionState(req) : null;
+      user = state ? state.user : null;
       if (!user && !OPEN.has(route)) deny(401, "Please sign in.");
+      if (state && state.setupRequired && !SETUP_ONLY.has(route)) deny(403, "Please set up two-step sign-in first.");
     }
-    const out = await handler(req, res, user);
+    const out = await handler(req, res, user, state);
     if (out !== undefined) res.status(200).json(out);
   } catch (err) {
     if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });

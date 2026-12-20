@@ -295,9 +295,10 @@ async function run(reg, body, opts = {}) {
   const errors = [];
   const results = [];
   const idsSeen = new Set();
-  data.forEach((cells, i) => {
+  for (let i = 0; i < data.length; i++) {
+    const cells = data[i];
     const row = i + 2; // spreadsheet row: the header is row 1
-    if (cells.every((v) => String(v).trim() === "")) return;
+    if (cells.every((v) => String(v).trim() === "")) continue;
     try {
       const input = {};
       let id = "";
@@ -318,10 +319,12 @@ async function run(reg, body, opts = {}) {
         const patch = {};
         for (const [k, v] of Object.entries(input)) if (v !== null && !(Array.isArray(v) && !v.length)) patch[k] = v;
         const next = core.update(reg, current, patch, by, { ctx });
+        if (reg.validateAsync) await reg.validateAsync(next, ctx);
         results.push({ row, action: next.updatedAt === current.updatedAt ? "unchanged" : "update", rec: next });
       } else {
         if (id && !validId(reg, id)) core.fail(`"${id}" is not a ${reg.singular.toLowerCase()} id. Leave the id blank for a new record.`);
         const rec = core.create(reg, input, { by, ctx, id: id || undefined });
+        if (reg.validateAsync) await reg.validateAsync(rec, ctx);
         results.push({ row, action: "create", rec });
       }
     } catch (err) {
@@ -329,7 +332,7 @@ async function run(reg, body, opts = {}) {
       if (!(err instanceof InputError)) throw err;
       errors.push({ row, message: err.message });
     }
-  });
+  }
 
   const creates = results.filter((r) => r.action === "create").length;
   const updates = results.filter((r) => r.action === "update").length;

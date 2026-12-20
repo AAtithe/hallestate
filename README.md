@@ -202,6 +202,42 @@ Rules that matter:
 - Payroll stays in the payroll software. The people register holds no addresses, NI numbers, pay or health data.
 - Archive rather than delete, so the history stays complete. Only the owner can delete.
 
+### Second round: risk, evidence, money and the map
+
+| Area | What it does |
+|---|---|
+| Repairs and inspections | Every repair with reported, acknowledged, investigated, made safe, started and completed dates. Deadlines in working days (England and Wales bank holidays): hazards such as damp and mould follow Awaab's Law timings as the Renters' Rights Act 2025 extends them to private renting (constants in repairs.js, commencement still to be set by regulations); routine repairs 28 days. Inspections every six months for let dwellings, rolling forward when marked done. Repairs board for the weekly meeting. A printable disrepair timeline for any property: the evidence a landlord needs to defend a claim. |
+| Grant evidence | Dated records of the work each Countryside Stewardship commitment pays for (what, where, how much, who, photos), with a coverage grid by agreement year: covered, at risk, gap. A commitment must use the agreement's own wording. |
+| Insurance | Every policy, its sections, sums insured, renewal, the properties and businesses it covers. Gaps: properties on no policy, businesses with staff but no employers' liability (Employers' Liability (Compulsory Insurance) Act 1969), businesses with property owner's cover only. |
+| Risks and decisions | Risk register scored likelihood x impact on a 5 x 5 heat map, each risk tied to a live figure from the registers (arrears, compliance gaps, repairs overdue, grant and evidence gaps, insurance gaps). Board decisions log with owners and dates. Printable board pack drawn from every register. |
+| Xero | Connect once (owner). Receipts from the bank feed are matched to tenancies and grants, never on amount alone; accept, assign or ignore each one. Draft rent invoices for commercial lets with the right VAT treatment (never approved or sent from here). Profit and loss by business using a Xero tracking category. |
+| VAT and notices | Option to tax on commercial property (dwellings cannot be opted), VAT on rent, net, VAT and gross on the rent roll. Section 13 rent increase figures with the earliest valid start date (52 weeks since the last increase, notice period, two months under the Renters' Rights Act); the prescribed form itself must still be used. Rent statements and a polite first arrears letter. |
+| Documents | One SharePoint folder per property; a check lists properties, certificates and leases with no document linked. |
+| Map | /admin/#/map. Every property on OpenStreetMap, coloured by occupancy, compliance, repairs or kind, with field boundaries. "Find positions from postcodes" places pins approximately (postcodes.io); "Edit positions" lets you drag each pin to the exact spot. No map library or paid service. |
+
+### Security and backups
+
+- Two-step sign-in: each person can turn it on under their name (Microsoft or Google Authenticator), with eight one-off recovery codes. The owner can require it for everyone on the Team screen, and reset it for someone who loses their phone.
+- Forgotten password: a single-use link by email, valid 30 minutes. The owner account set in Vercel changes its password with `npm run hash-password`.
+- Backups: every night at 02:30 the whole database is encrypted and saved to Vercel Blob, kept 90 days. The owner can download a copy or restore one from the Backups screen (type RESTORE to confirm; a safety copy is taken first). For large files: `node scripts/restore.js <file> --dry-run`, then without `--dry-run`.
+
+### Going live: settings in Vercel
+
+| Variable | Needed for |
+|---|---|
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Database (Storage, Upstash for Redis, London or Ireland) |
+| `ESTATE_OWNER_EMAIL`, `ESTATE_OWNER_PASSWORD_HASH`, `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_NAME` | Sign-in (`npm run hash-password`) |
+| `RESEND_API_KEY`, `ESTATE_FROM_EMAIL` | Customer emails, password resets, weekly digest |
+| `CRON_SECRET` | Weekly digest and nightly backup |
+| `ESTATE_DIGEST_TO` | Who gets the Monday compliance email |
+| `BLOB_READ_WRITE_TOKEN` | Nightly backups (connect a Vercel Blob store) |
+| `BACKUP_KEY` | Encrypts backups. 16+ characters. Keep a copy outside Vercel (a password manager), or the backups cannot be opened. |
+| `ESTATE_ADMIN_URL` | Optional. Address used in reset links, default https://witherslackestate.co.uk |
+| `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET` | Xero link. Create a Web app at developer.xero.com with redirect `https://witherslackestate.co.uk/api/estate/?r=xerocallback`. Optional: `XERO_REDIRECT_URI`, `XERO_SCOPES`, `XERO_RENT_ACCOUNT` (default 200), `XERO_TRACKING_CATEGORY` (the category that splits the businesses) |
+| `ESTATE_LANDLORD_NAME`, `ESTATE_LANDLORD_ADDRESS` | Optional. Landlord details on notices and letters |
+
+Then: sign in, turn on two-step sign-in, require it for everyone, add Laura, Kate and Minnie with only the areas they need, import the confirmed data, and run "Find positions from postcodes" on the map.
+
 ### Loading the estate's data
 
 Import screen: choose a register, download its template or paste a spreadsheet saved as CSV, press Check to see every error without saving, then Import. Nothing is saved if any row has an error. Column headings can be the field names or the labels; money can be "£6,480.00"; dates can be 15/11/2019; a tenancy's property can be the property's name.
