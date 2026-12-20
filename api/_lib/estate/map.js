@@ -5,7 +5,8 @@
 // other field. This module only gathers what the map draws and offers three
 // routes:
 //   GET  mapdata   every property with its position, occupancy, rent,
-//                  compliance gaps and open repairs
+//                  compliance gaps and open repairs, and every land parcel
+//                  with its boundary (from the land module, when present)
 //   POST geocode   fill in missing positions from postcode centroids
 //   POST mapmove   set one property's exact position (dragged on the map)
 //
@@ -175,6 +176,18 @@ async function repairsByProperty(ctx) {
   return out;
 }
 
+// Land parcels with their boundaries, or null where the land module is not
+// there. A failure here must not take the property pins down with it.
+async function landParcels(ctx) {
+  if (!ctx.registers.parcels) return null;
+  try {
+    return await require("./land").mapParcels(ctx);
+  } catch (err) {
+    console.error("Map could not load land parcels", err);
+    return null;
+  }
+}
+
 // --------------------------------------------------------------------------
 // Routes
 // --------------------------------------------------------------------------
@@ -183,7 +196,7 @@ async function mapData(ctx) {
   const E = require("./index");
   const reg = E.REGISTERS.properties;
   const props = await loadSafe(ctx, "properties");
-  const [missing, repairs] = await Promise.all([complianceMissing(ctx, props), repairsByProperty(ctx)]);
+  const [missing, repairs, parcels] = await Promise.all([complianceMissing(ctx, props), repairsByProperty(ctx), landParcels(ctx)]);
 
   const out = [];
   for (const p of props) {
@@ -217,8 +230,10 @@ async function mapData(ctx) {
     zoom: START_ZOOM,
     bounds: BOUNDS,
     canPosition: hasPositionFields(reg),
-    checks: { compliance: missing !== null, repairs: repairs !== null },
+    checks: { compliance: missing !== null, repairs: repairs !== null, land: parcels !== null },
     properties: out,
+    // Land parcels drawn under the pins; see land.mapParcels for the shape.
+    parcels: parcels || [],
   };
 }
 

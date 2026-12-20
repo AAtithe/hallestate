@@ -174,6 +174,8 @@ const routes = {
   "DELETE item": async ({ user, q }) => {
     if (user.role !== "owner") deny(403, "Only the owner can delete. Archive it instead.");
     const { reg, rec } = await loadItem(q, user);
+    // A document's file lives in SharePoint or Blob; its own delete removes both.
+    if (reg.name === "docs") deny(400, "Use \"Delete document and file\" on the document's page.");
     await store.remove(E.collection(reg.name), rec.id);
     await audit(user, "deleted", rec.id, `${reg.singular}: ${E.title(reg, rec)}`);
     return { ok: true };

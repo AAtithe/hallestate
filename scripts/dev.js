@@ -33,6 +33,11 @@ function withHelpers(res) {
   return res;
 }
 
+const HEADER_RULES = (JSON.parse(fs.readFileSync(path.join(ROOT, "vercel.json"), "utf8")).headers || []).map((r) => ({
+  test: (p) => p.startsWith(r.source.replace("/:path*", "")),
+  headers: r.headers,
+}));
+
 http
   .createServer((req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
@@ -57,6 +62,11 @@ http
         }
       });
       return;
+    }
+    // Send the same security headers as production (vercel.json), so a
+    // page that only works without them fails here first.
+    for (const rule of HEADER_RULES) {
+      if (rule.test(url.pathname)) for (const hd of rule.headers) res.setHeader(hd.key, hd.value);
     }
     if (url.pathname === "/") {
       res.writeHead(302, { Location: "/estate/" });

@@ -14,6 +14,7 @@
     detail: {}, // register name -> function (record, related, reload) returning an element
     actions: {}, // register name -> function (record, reload) returning buttons
     listFilters: {}, // register name -> [{ key, label, options }]
+    recordPanels: [], // function (register, record, reload) -> element, on every record page
   });
 
   var URGENCY = { overdue: "Overdue", due: "Due within 30 days", upcoming: "Coming up", undated: "No date" };
@@ -183,11 +184,12 @@
   // module page's key; anything a later module adds lands under "More".
   var TAB_GROUPS = [
     ["Overview", ["overview", "calendar", "map", "boardpack"]],
-    ["Property", ["properties", "tenancies", "rentroll", "repairs", "repairsboard", "inspections", "documents"]],
+    ["Property", ["properties", "tenancies", "rentroll", "rentreview", "leases", "repairs", "repairsboard", "inspections"]],
+    ["Land", ["land", "parcels"]],
     ["Compliance", ["gaps", "certificates", "obligations", "insurance"]],
     ["Grants", ["grants", "grantincome", "evidence"]],
     ["Governance", ["risks", "decisions"]],
-    ["Data", ["import", "xero"]],
+    ["Data", ["library", "documents", "import", "xero"]],
   ];
   var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks" };
 
@@ -339,7 +341,8 @@
     A.api("GET", "item", { reg: r.name, id: id }).then(function (res) {
       var rec = res.record;
       var me = A.me();
-      var facts = h("dl", { class: "facts" }, r.fields.map(function (f) {
+      // Fields marked hideOnRecord (map boundaries) are too long to list.
+      var facts = h("dl", { class: "facts" }, r.fields.filter(function (f) { return !f.hideOnRecord; }).map(function (f) {
         return [h("dt", { text: f.label }), h("dd", null, format(f, rec[f.key], rec))];
       }));
       var editing = false;
@@ -369,6 +372,8 @@
             UI.detail[r.name] ? UI.detail[r.name](rec, res.related, reload) : null),
           h("div", null,
             UI.actions[r.name] ? UI.actions[r.name](rec, reload) : null,
+            // Panels every record page shows, such as attached documents.
+            UI.recordPanels.map(function (fn) { try { return fn(r, rec, reload); } catch (e) { return null; } }),
             h("section", { class: "panel" }, h("h3", { text: "Notes" }),
               rec.notes.length ? h("ul", { class: "log" }, rec.notes.slice().reverse().map(function (n) { return h("li", null, h("time", { text: A.when(n.at) + ", " + n.by }), n.text); })) : h("p", { class: "small muted", text: "No notes yet." }),
               h("br"), noteForm),

@@ -44,6 +44,9 @@
         else if (k.slice(0, 2) === "on") el.addEventListener(k.slice(2), v);
         else if (k === "value") el.value = v;
         else if (k === "checked") el.checked = Boolean(v);
+        // The page's security policy blocks inline style attributes, but
+        // styles set through the DOM are allowed, so "style" goes that way.
+        else if (k === "style") el.style.cssText = v;
         else el.setAttribute(k, v === true ? "" : v);
       });
     }
@@ -1118,7 +1121,8 @@
 
   var ext = { pages: {}, nav: [] };
   window.EstateAdmin = {
-    h: h, append: append, show: show, toast: toast, money: money, toPence: toPence, pounds: pounds,
+    // append(el, child, child, ...): takes any number of children, like h().
+    h: h, append: function (el) { for (var i = 1; i < arguments.length; i++) append(el, arguments[i]); return el; }, show: show, toast: toast, money: money, toPence: toPence, pounds: pounds,
     date: date, when: when, todayIso: todayIso, cap: cap, field: field, select: select,
     errorLine: errorLine, setError: setError, submitter: submitter, stat: stat,
     canSee: canSee, me: function () { return me; },

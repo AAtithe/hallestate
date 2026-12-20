@@ -49,6 +49,33 @@ const FREQUENCIES = [
   ["yearly", "Yearly"],
 ];
 
+// Lease terms for commercial, agricultural and sporting lettings, read by the
+// lease schedule (leases.js) and the rent review module.
+const REVIEW_BASES = [
+  ["open-market-upward-only", "Open market, upward only"],
+  ["open-market", "Open market, up or down"],
+  ["rpi", "RPI"],
+  ["cpi", "CPI"],
+  ["fixed-steps", "Fixed steps"],
+  ["turnover", "Turnover"],
+  ["statutory", "Statutory (FBT or 1986 Act)"],
+  ["none", "No review"],
+];
+
+const REPAIRING = [
+  ["fri", "Full repairing and insuring"],
+  ["iri", "Internal repairing and insuring"],
+  ["internal", "Internal repairs only"],
+  ["landlord", "Landlord repairs"],
+  ["other", "Other"],
+];
+
+const BREAK_PARTIES = [
+  ["landlord", "Landlord"],
+  ["tenant", "Tenant"],
+  ["mutual", "Either party"],
+];
+
 // Months in one rent period. A tenancy with no frequency is treated as monthly,
 // the commonest for cottages and the smallest amount to call arrears on.
 const PERIOD_MONTHS = { monthly: 1, quarterly: 3, "half-yearly": 6, yearly: 12 };
@@ -259,6 +286,30 @@ function tenancyVatWarning(t, property) {
   return null;
 }
 
+// The last day of a fixed term: the end date, or the start plus the term in
+// years less a day (a 10 year lease from 1 January runs to 31 December).
+function termEnd(t) {
+  if (t.endDate) return t.endDate;
+  if (!t.startDate || !(Number(t.termYears) > 0)) return null;
+  const d = new Date(Date.parse(core.addMonthsExact(t.startDate, Math.round(Number(t.termYears) * 12))) - 86400000);
+  return d.toISOString().slice(0, 10);
+}
+
+// Rules on the tenancy record that core.create and core.update apply. Lease
+// dates are checked against each other so the lease schedule can trust them.
+function validateTenancy(t) {
+  if (t.firstReviewDate && t.startDate && t.firstReviewDate <= t.startDate) core.fail("The first review date must be after the start date.");
+  if (Array.isArray(t.breakDates) && t.breakDates.length) {
+    const end = termEnd(t);
+    const dates = t.breakDates.map((d) => core.cleanValue({ key: "breakDates", label: `Break date "${String(d).slice(0, 20)}"`, type: "date" }, d));
+    for (const d of dates) {
+      if (t.startDate && d <= t.startDate) core.fail(`Break date ${d} is not after the start date.`);
+      if (end && d > end) core.fail(`Break date ${d} is after the end of the term (${end}).`);
+    }
+    t.breakDates = [...new Set(dates)].sort();
+  }
+}
+
 // Rules on the property record that core.create and core.update apply.
 function validateProperty(p) {
   const hasLat = p.lat !== null && p.lat !== undefined;
@@ -353,7 +404,7 @@ const properties = {
     { key: "lat", label: "Latitude", type: "number", min: -90, max: 90, group: "Location", placeholder: "54.2546" },
     { key: "lng", label: "Longitude", type: "number", min: -180, max: 180, group: "Location", placeholder: "-2.8722" },
     { key: "locationApprox", label: "Location is approximate", type: "bool", group: "Location", help: "The pin is near the property, not on it." },
-    { key: "boundary", label: "Boundary", type: "list", max: 40, group: "Location", help: "One lat,lng point per line, for fields and woodland" },
+    { key: "boundary", label: "Boundary", type: "list", max: 40, group: "Location", hideOnRecord: true, help: "One lat,lng point per line, for fields and woodland" },
     { key: "optionToTax", label: "Opted to tax", type: "bool", group: "VAT", help: OPTION_HELP },
     { key: "optedOn", label: "Option made on", type: "date", group: "VAT" },
     { key: "hmrcNotified", label: "HMRC notified on", type: "date", group: "VAT", help: "The date form VAT1614A was sent. It must be within 30 days of the option." },
@@ -397,6 +448,25 @@ const tenancies = {
     { key: "reviewDate", label: "Next rent review", type: "date", group: "Dates" },
     { key: "breakDate", label: "Break date", type: "date", group: "Dates" },
     { key: "noticeGiven", label: "Notice given", type: "date", group: "Dates" },
+    { key: "termYears", label: "Term in years", type: "number", min: 0, max: 999, group: "Lease terms", help: "Used for the end of the term when no end date is entered." },
+    { key: "reviewCycleYears", label: "Review every (years)", type: "number", min: 0, max: 50, group: "Lease terms", help: "Commercial leases usually 3 or 5. FBTs have a statutory review every 3 years, 1986 Act tenancies every 3 years by arbitration, unless set here." },
+    { key: "reviewBasis", label: "Review basis", type: "select", options: REVIEW_BASES, group: "Lease terms" },
+    { key: "upwardOnly", label: "Upward only", type: "bool", group: "Lease terms" },
+    { key: "firstReviewDate", label: "First review", type: "date", group: "Lease terms", help: "Leave blank when the first review is one cycle after the start." },
+    { key: "indexBase", label: "Index base", type: "text", max: 60, group: "Lease terms", placeholder: "CPI Jan 2024", help: "For RPI or CPI reviews: the index and month the rent was last set from." },
+    { key: "turnoverPercent", label: "Turnover rent %", type: "number", min: 0, max: 100, group: "Lease terms" },
+    { key: "breakDates", label: "Break dates", type: "list", max: 10, group: "Lease terms", help: "One date per line, YYYY-MM-DD, within the term." },
+    { key: "breakNoticeMonths", label: "Break notice (months)", type: "number", min: 0, max: 60, group: "Lease terms" },
+    { key: "breakParty", label: "Break for", type: "select", options: BREAK_PARTIES, group: "Lease terms" },
+    { key: "repairing", label: "Repairing", type: "select", options: REPAIRING, group: "Lease terms" },
+    { key: "serviceCharge", label: "Service charge a year", type: "money", group: "Lease terms" },
+    { key: "insuranceRent", label: "Insurance rent a year", type: "money", group: "Lease terms" },
+    { key: "rentDeposit", label: "Rent deposit", type: "money", group: "Lease terms" },
+    { key: "guarantor", label: "Guarantor", type: "text", group: "Lease terms" },
+    { key: "permittedUse", label: "Permitted use", type: "text", group: "Lease terms" },
+    { key: "s25Served", label: "Section 25 notice served", type: "date", group: "Lease terms", help: "1954 Act protected leases: the date the landlord's notice was served." },
+    { key: "s26Received", label: "Section 26 request received", type: "date", group: "Lease terms", help: "1954 Act protected leases: the date the tenant's request for a new lease arrived." },
+    { key: "contractedOutConfirmed", label: "Contracted out, evidence held", type: "bool", group: "Lease terms", help: "A contracted-out lease needs the warning notice and the tenant's declaration before the lease was signed. Keep the evidence." },
     { key: "toConfirm", label: "To confirm", type: "bool", group: "Records", help: "Loaded from an old document; someone still has to check it." },
     { key: "source", label: "Source", type: "text", group: "Records", placeholder: "Lease, email, rent roll" },
     { key: "leaseUrl", label: "Lease document", type: "url", group: "Records", help: "Link to the signed lease or tenancy agreement." },
@@ -405,6 +475,7 @@ const tenancies = {
     { key: "nextRentDue", label: "Next rent due", type: "date", computed: true },
   ],
   derive: deriveTenancy,
+  validate: validateTenancy,
 };
 
 const rentReceipts = {
@@ -695,4 +766,9 @@ module.exports = {
   VAT_RATE,
   rentRoll,
   TENANCY_TYPES,
+  REVIEW_BASES,
+  REPAIRING,
+  BREAK_PARTIES,
+  termEnd,
+  typeLabel,
 };

@@ -221,3 +221,55 @@ test("the map routes need a signed-in user", async () => {
   const res = await H.call(handler, { query: { r: "mapdata" } });
   assert.equal(res.status, 401);
 });
+
+test("mapdata includes land parcels with rings, centroid, tenant and grants", async (t) => {
+  if (!E.REGISTERS.parcels) return t.skip("No land register yet.");
+  const farm = await add("properties", { name: "Map Land Farm", kind: "farm" });
+  const ten = await add("tenancies", { property: farm.id, tenant: "E. Grazier", tenancyType: "fbt", status: "current", rent: 240000, startDate: "2024-03-25" });
+  const grant = await add("grants", { title: "Map Land SFI", scheme: "sfi", status: "active" });
+  const ring = [[-2.88, 54.25], [-2.87, 54.25], [-2.87, 54.256], [-2.88, 54.256], [-2.88, 54.25]];
+  const hole = [[-2.876, 54.252], [-2.875, 54.252], [-2.875, 54.253], [-2.876, 54.253], [-2.876, 54.252]];
+  const p = await add("parcels", { name: "Map Land Field", parcelId: "SD4382 0001", landUse: "pasture", tenancy: ten.id, grants: [grant.id], designation: ["SSSI"], geometry: JSON.stringify({ type: "Polygon", coordinates: [ring, hole] }) });
+  const bare = await add("parcels", { name: "Map Land Unmapped", landUse: "woodland", inHand: true, compartment: "18", hectaresStated: 3 });
+
+  const d = await mapdata();
+  assert.equal(d.checks.land, true);
+  const hit = d.parcels.find((x) => x.id === p.id);
+  assert.equal(hit.tenant, "E. Grazier");
+  assert.equal(hit.tenancy, ten.id);
+  assert.equal(hit.rent, 240000);
+  assert.equal(hit.holding, "let");
+  assert.deepEqual(hit.grants, [{ id: grant.id, title: "Map Land SFI" }]);
+  assert.deepEqual(hit.designations, ["SSSI"]);
+  assert.deepEqual(hit.ringsPerPolygon, [2]);
+  assert.equal(hit.rings.length, 2);
+  // [lat, lng] order, closing point left off for drawing.
+  assert.deepEqual(hit.rings[0], [[54.25, -2.88], [54.25, -2.87], [54.256, -2.87], [54.256, -2.88]]);
+  near(hit.centroid[0], 54.253, 0.001);
+  near(hit.centroid[1], -2.875, 0.001);
+  assert.equal(hit.areaHa, p.areaHa);
+  const b = d.parcels.find((x) => x.id === bare.id);
+  assert.deepEqual(b.rings, []);
+  assert.equal(b.hectares, 3);
+  assert.equal(b.holding, "in-hand");
+  assert.equal(b.compartment, "18");
+});
+
+test("browser parcel helpers: hit test with holes, area, rings back to GeoJSON", () => {
+  const outer = [[54.25, -2.88], [54.25, -2.87], [54.26, -2.87], [54.26, -2.88]];
+  const hole = [[54.254, -2.876], [54.254, -2.874], [54.256, -2.874], [54.256, -2.876]];
+  assert.ok(browser.pointInRings(54.252, -2.875, [outer, hole]));
+  assert.ok(!browser.pointInRings(54.255, -2.875, [outer, hole]), "inside the hole is outside");
+  assert.ok(!browser.pointInRings(54.27, -2.875, [outer]));
+  // Same sphere formula as the server.
+  const L = require("../api/_lib/estate/land");
+  const geo = browser.ringsToGeometry([outer, hole], [2]);
+  assert.equal(geo.type, "Polygon");
+  assert.deepEqual(geo.coordinates[0][0], [-2.88, 54.25]);
+  assert.deepEqual(geo.coordinates[0][0], geo.coordinates[0].at(-1));
+  near(browser.ringHectares(outer), L.geometryArea(L.normaliseGeometry({ type: "Polygon", coordinates: [geo.coordinates[0]] })) / 10000, 1e-6);
+  const multi = browser.ringsToGeometry([outer, hole, outer], [2, 1]);
+  assert.equal(multi.type, "MultiPolygon");
+  assert.equal(multi.coordinates.length, 2);
+  assert.deepEqual(browser.bboxOf([outer]), [54.25, -2.88, 54.26, -2.87]);
+});

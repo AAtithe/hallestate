@@ -177,7 +177,7 @@ The Resend and Stripe variables above are still needed for emails and card payme
 
 ### Locally
 
-`npm run dev` uses a file database at `.data/estate.json` (ignored by git). Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in, the admin API and every estate register.
+`npm run dev` uses a file database at `.data/estate.json` and keeps documents in `.data/docs` (both ignored by git). It sends the same security headers as production, so a screen that would be blocked live is blocked locally too. Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in, the admin API and every estate register.
 
 ## Estate registers (/admin/#/estate)
 
@@ -214,6 +214,18 @@ Rules that matter:
 | VAT and notices | Option to tax on commercial property (dwellings cannot be opted), VAT on rent, net, VAT and gross on the rent roll. Section 13 rent increase figures with the earliest valid start date (52 weeks since the last increase, notice period, two months under the Renters' Rights Act); the prescribed form itself must still be used. Rent statements and a polite first arrears letter. |
 | Documents | One SharePoint folder per property; a check lists properties, certificates and leases with no document linked. |
 | Map | /admin/#/map. Every property on OpenStreetMap, coloured by occupancy, compliance, repairs or kind, with field boundaries. "Find positions from postcodes" places pins approximately (postcodes.io); "Edit positions" lets you drag each pin to the exact spot. No map library or paid service. |
+
+### Third round: land, leases, rent reviews and documents
+
+| Area | What it does |
+|---|---|
+| Land and woodland | Land parcel register with real boundaries: RPA field parcels, woodland compartments, moss, nature reserve. Hectares measured from the boundary and checked against the RPA figure. Land use, woodland management, felling licence and woodland plan expiry, designations (SSSI and others), the tenancy that farms it and the grants on it. Import GeoJSON or KML from the Rural Payments service, QGIS, Google Earth, PT Mapper or Avenza; British National Grid is converted automatically. Load the RPA parcels first, then the woodland compartments. |
+| Map | Land drawn under the property pins, coloured by land use, holding (each tenant a colour, in hand hatched), grant agreement or woodland compartment. Draw a parcel or reshape one on the map. Hectares shown for what is on screen. |
+| Lease schedule | Every commercial, farm and sporting letting: term, expiry, breaks and notice dates, review cycle and basis, repairing terms, service charge, deposit, 1954 Act status and the section 25 window. Next review worked out from the cycle; FBT statutory reviews with their 12 to 24 month notice window; 1986 Act reviews. WAULT to expiry and to break, a ten year timeline and passing rent by year. CSV for the valuer or the bank. |
+| Rent reviews | For every tenancy: what rule applies (section 13, fair rent, FBT and 1986 Act statutory review, lease clause, staff housing policy), the earliest date a rise can start and the date notice must be served by, and the gap to market rent. Propose rises in bulk by percentage, index or to market, preview the total, then track each one through served, agreed, challenged and determined until the new rent is applied. |
+| Documents | Upload leases, certificates, plans and photos onto any record; open them only through the signed-in backend, with every download logged. A person can only open a document if they can see every record it is attached to. Searchable library and documents expiring soon. Files are kept in the estate's SharePoint site (preferred) or encrypted in Vercel Blob. Up to 3.2 MB through the backend; larger files go straight to SharePoint. |
+
+SharePoint for documents: register an app in Entra (App registrations, New), give it the Microsoft Graph application permission `Sites.Selected` and grant admin consent, then grant that app write access to the estate site only (Graph: `POST /sites/{site-id}/permissions`). Find the document library's drive id with `GET /sites/{site-id}/drives`. Set `SHAREPOINT_TENANT_ID`, `SHAREPOINT_CLIENT_ID`, `SHAREPOINT_CLIENT_SECRET`, `SHAREPOINT_DRIVE_ID` and optionally `SHAREPOINT_FOLDER` in Vercel. Using `Sites.Selected` keeps the backend out of every other SharePoint site, including client files. Without SharePoint, set `BLOB_READ_WRITE_TOKEN` and `DOCS_KEY` (kept in a password manager: documents cannot be opened without it).
 
 ### Security and backups
 
