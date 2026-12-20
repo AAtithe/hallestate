@@ -16,6 +16,8 @@ const { tooMany } = require("./_lib/limit");
 const { today } = require("../assets/js/stays");
 
 const ACTIVITY_KEEP = 2000;
+// Businesses with website settings (the estate and people areas have none).
+const SETTINGS_BUSINESSES = ["halecat", "woodlands", "orchards"];
 let dummyHash;
 
 class HttpError extends Error {
@@ -248,7 +250,7 @@ const routes = {
 
   "GET settings": async (req, res, user) => {
     const business = query(req).business;
-    if (!auth.BUSINESSES.includes(business)) deny(400, "Unknown business.");
+    if (!SETTINGS_BUSINESSES.includes(business)) deny(400, "Unknown business.");
     if (!auth.canSee(user, business)) deny(403, "You don't have access to that business.");
     const overrides = (await store.getDoc(`settings:${business}`)) || {};
     return { defaults: settings.defaults(business), overrides, live: settings.merge(business, settings.defaults(business), overrides) };
@@ -256,7 +258,7 @@ const routes = {
 
   "PUT settings": async (req, res, user) => {
     const business = query(req).business;
-    if (!auth.BUSINESSES.includes(business)) deny(400, "Unknown business.");
+    if (!SETTINGS_BUSINESSES.includes(business)) deny(400, "Unknown business.");
     if (!auth.canSee(user, business)) deny(403, "You don't have access to that business.");
     let saved;
     try {
@@ -271,7 +273,7 @@ const routes = {
   "DELETE settings": async (req, res, user) => {
     requireOwner(user);
     const business = query(req).business;
-    if (!auth.BUSINESSES.includes(business)) deny(400, "Unknown business.");
+    if (!SETTINGS_BUSINESSES.includes(business)) deny(400, "Unknown business.");
     await settings.reset(business);
     await audit(user, "reset settings", business);
     return { ok: true };

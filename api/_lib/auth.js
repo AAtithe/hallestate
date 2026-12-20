@@ -15,7 +15,8 @@ const { store } = require("./store");
 
 const COOKIE = "estate_admin";
 const SESSION_HOURS = 12;
-const BUSINESSES = ["halecat", "woodlands", "orchards"];
+// Trading businesses, then the estate registers and the people register.
+const BUSINESSES = ["halecat", "woodlands", "orchards", "estate", "people"];
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 32 };
 
 function hashPassword(password) {

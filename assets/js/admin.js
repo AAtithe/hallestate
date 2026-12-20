@@ -20,6 +20,14 @@
     firewood: { business: "woodlands", path: "firewood", statuses: ["new", "scheduled", "delivered", "cancelled"] },
     shop: { business: "orchards", path: "shop", statuses: ["new", "packed", "fulfilled", "cancelled", "refunded"] },
   };
+  // Every access area a person can be given, for the Team screen.
+  var AREAS = {
+    halecat: "Halecat House",
+    woodlands: "Witherslack Woodlands",
+    orchards: "Witherslack Orchards",
+    estate: "Estate registers (property, compliance, grants)",
+    people: "People register",
+  };
   var METHODS = [["card", "Card"], ["bacs", "BACS"], ["cash", "Cash"], ["cheque", "Cheque"], ["stripe", "Stripe"], ["other", "Other"]];
 
   // ------------------------------------------------------------------------
@@ -116,7 +124,7 @@
     el.hidden = !msg;
   }
 
-  function api(method, route, params, payload) {
+  function api(method, route, params, payload, base) {
     var qs = "r=" + encodeURIComponent(route);
     Object.keys(params || {}).forEach(function (k) {
       if (params[k] !== undefined && params[k] !== null && params[k] !== "") qs += "&" + encodeURIComponent(k) + "=" + encodeURIComponent(params[k]);
@@ -127,7 +135,7 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(payload || {});
     }
-    return fetch("/api/admin/?" + qs, opts).then(function (r) {
+    return fetch((base || "/api/admin/") + "?" + qs, opts).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
         if (r.status === 401 && route !== "login") {
           me = null;
@@ -175,6 +183,7 @@
     Object.keys(BUSINESS).forEach(function (b) {
       if (canSee(b)) links.push(["#/" + BUSINESS[b].path, BUSINESS[b].plural]);
     });
+    ext.nav.forEach(function (n) { if (!n.area || canSee(n.area)) links.push([n.href, n.text]); });
     links.push(["#/customers", "Customers"], ["#/settings", "Settings"], ["#/export", "Exports"]);
     if (me.role === "owner") links.push(["#/team", "Team"], ["#/activity", "Activity"]);
     var current = location.hash.split("/").slice(0, 2).join("/") || "#/";
@@ -194,6 +203,7 @@
     var parts = location.hash.replace(/^#\/?/, "").split("/");
     var page = parts[0] || "";
     if (page === "") return overview();
+    if (ext.pages[page]) return ext.pages[page](parts.slice(1));
     if (page === "customers") return customersPage();
     if (page === "settings") return settingsPage(parts[1]);
     if (page === "export") return exportPage();
@@ -796,12 +806,12 @@
   // ------------------------------------------------------------------------
 
   function businessChecks(selected) {
-    return h("div", { class: "row" }, Object.keys(BUSINESS).map(function (b) {
-      return h("label", { class: "check" }, h("input", { type: "checkbox", name: "b-" + b, checked: (selected || []).indexOf(b) !== -1 }), BUSINESS[b].name);
+    return h("div", { class: "row" }, Object.keys(AREAS).map(function (b) {
+      return h("label", { class: "check" }, h("input", { type: "checkbox", name: "b-" + b, checked: (selected || []).indexOf(b) !== -1 }), AREAS[b]);
     }));
   }
   function readChecks(el) {
-    return Object.keys(BUSINESS).filter(function (b) { return el["b-" + b].checked; });
+    return Object.keys(AREAS).filter(function (b) { return el["b-" + b].checked; });
   }
 
   function teamPage() {
@@ -817,7 +827,7 @@
             if (pw) api("PATCH", "user", { id: u.id }, { password: pw }).then(function () { toast("Password reset."); }).catch(function (e) { toast(e.message); });
           } }), " · ",
           h("button", { type: "button", class: "link", text: "Change access", onclick: function () { editAccess(u); } }));
-        return h("tr", null, h("td", { text: u.name }), h("td", { text: u.email }), h("td", { text: u.role === "owner" ? "Owner (everything)" : (u.businesses.map(function (b) { return BUSINESS[b].name; }).join(", ") || "Nothing yet") }),
+        return h("tr", null, h("td", { text: u.name }), h("td", { text: u.email }), h("td", { text: u.role === "owner" ? "Owner (everything)" : (u.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") || "Nothing yet") }),
           h("td", { text: u.active ? "Active" : "Switched off" }), h("td", null, actions));
       });
       var err = errorLine();
@@ -872,13 +882,40 @@
       return api("POST", "password", null, { current: form.elements.current.value, next: form.elements.next.value }).then(function () { form.reset(); toast("Password changed. Other devices are signed out."); });
     });
     show(h("h1", { text: me.name || me.email }),
-      h("p", { class: "muted", text: me.email + ". " + (me.role === "owner" ? "Owner: you see everything." : "You run " + me.businesses.map(function (b) { return BUSINESS[b].name; }).join(", ") + ".") }),
+      h("p", { class: "muted", text: me.email + ". " + (me.role === "owner" ? "Owner: you see everything." : "You can see " + me.businesses.map(function (b) { return AREAS[b] || b; }).join(", ") + ".") }),
       me.fromEnv ? h("p", { class: "info-box", text: "Your password is set in Vercel as ESTATE_OWNER_PASSWORD_HASH. Run npm run hash-password to make a new one." }) : form);
   }
 
   // ------------------------------------------------------------------------
   // Start
   // ------------------------------------------------------------------------
+
+  // ------------------------------------------------------------------------
+  // Extension points for the estate registers (assets/js/estate-*.js)
+  // ------------------------------------------------------------------------
+
+  var ext = { pages: {}, nav: [] };
+  window.EstateAdmin = {
+    h: h, append: append, show: show, toast: toast, money: money, toPence: toPence, pounds: pounds,
+    date: date, when: when, todayIso: todayIso, cap: cap, field: field, select: select,
+    errorLine: errorLine, setError: setError, submitter: submitter, stat: stat,
+    canSee: canSee, me: function () { return me; },
+    // Calls /api/estate the same way api() calls /api/admin.
+    api: function (method, route, params, payload) { return estateApi(method, route, params, payload); },
+    exportUrl: function (route, params) {
+      var qs = "r=" + encodeURIComponent(route);
+      Object.keys(params || {}).forEach(function (k) { if (params[k]) qs += "&" + encodeURIComponent(k) + "=" + encodeURIComponent(params[k]); });
+      return "/api/estate/?" + qs;
+    },
+    page: function (name, fn) { ext.pages[name] = fn; },
+    nav: function (href, text, area) { ext.nav.push({ href: href, text: text, area: area }); },
+    render: function () { render(); },
+  };
+
+  function estateApi(method, route, params, payload) {
+    var saved = api;
+    return saved(method, route, params, payload, "/api/estate/");
+  }
 
   window.addEventListener("hashchange", render);
   api("GET", "session").then(function (res) {
