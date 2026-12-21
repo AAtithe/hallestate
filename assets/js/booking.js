@@ -54,7 +54,9 @@
     if (fallback) fallback.hidden = false;
   }
 
-  fetch("booking.json")
+  // Live prices and rules from the estate backend, or the file if the API is not there.
+  fetch("/api/settings/?site=halecat")
+    .then(function (r) { return r.ok ? r : fetch("booking.json"); }, function () { return fetch("booking.json"); })
     .then(function (r) {
       if (!r.ok) throw new Error("No booking config");
       return r.json();

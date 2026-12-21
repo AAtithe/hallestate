@@ -1,10 +1,12 @@
 // GET /api/availability
-// Booked dates for Halecat House, from the bookings diary's iCal feed(s) plus
-// any manual closures in halecat/booking.json.
+// Booked dates for Halecat House: the bookings diary's iCal feed(s), bookings
+// confirmed in the estate backend, and closures set in the backend or in
+// halecat/booking.json. Dates only, never names.
 
-const config = require("../halecat/booking.json");
+const settings = require("./_lib/settings");
 const { today } = require("../assets/js/stays");
 const { fetchBooked, feedUrls } = require("./_lib/ical");
+const { confirmedRanges } = require("./_lib/halecat");
 
 module.exports = async (req, res) => {
   if (req.method !== "GET") {
@@ -24,11 +26,18 @@ module.exports = async (req, res) => {
       return res.status(502).json({ error: "We couldn't load the calendar just now." });
     }
   }
+  const config = await settings.load("halecat");
+  const confirmed = await confirmedRanges(from);
+  if (confirmed === null) {
+    // The backend holds bookings the diary may not, so never guess.
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(502).json({ error: "We couldn't load the calendar just now." });
+  }
 
-  // Shared caches hold this for ten minutes, so a busy day costs one diary read.
-  res.setHeader("Cache-Control", "public, max-age=0, s-maxage=600, stale-while-revalidate=1800");
+  // Shared caches hold this for five minutes, so a busy day costs few reads.
+  res.setHeader("Cache-Control", "public, max-age=0, s-maxage=300, stale-while-revalidate=1800");
   return res.status(200).json({
     live: urls.length > 0,
-    booked: booked.concat(config.blocked || []),
+    booked: booked.concat(confirmed, (config.blocked || []).map(({ start, end }) => ({ start, end }))),
   });
 };

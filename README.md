@@ -1,6 +1,6 @@
 # Witherslack Hall Estate websites
 
-One codebase, one design system, four sites:
+One codebase, one design system, four sites and the estate backend that runs them:
 
 | Folder        | Site                     | Domain                         | Accent            |
 |---------------|--------------------------|--------------------------------|-------------------|
@@ -131,6 +131,163 @@ Test with Stripe's test key and card 4242 4242 4242 4242 (any future date, any C
 
 Selling alcohol online needs a premises licence covering off-sales for the address the orders are sold from, with a named designated premises supervisor. Check the licence covers internet and mail order sales, and that your courier accepts alcohol with age-verified delivery.
 
+## Estate backend (/admin/)
+
+One place to run all three businesses: witherslackestate.co.uk/admin/. Each person signs in with their own account and sees only the businesses they run.
+
+What it does:
+
+- Overview: Halecat requests to answer, arrivals in the next 30 days and whether the house is occupied; firewood orders to call back and deliveries booked in; Orchards orders to pack; money owed by business; takings for the last twelve months.
+- Bookings, firewood orders and shop orders: every website request and paid order lands here automatically. Phone bookings and orders taken at the yard are added by hand. Each record has a status, an agreed amount, payments received (date, method, reference), notes and a full history of who changed what.
+- Halecat clash check: confirming a booking whose dates overlap another confirmed booking is refused unless "confirm anyway" is ticked. Confirmed bookings close their dates on the public calendar automatically.
+- Customer emails: tick "Email the customer" when confirming or declining a booking, booking in a firewood delivery, or packing or sending a shop order. Each business emails from its own address.
+- Settings: prices, sold out, delivery charges, free delivery villages, Christmas dates, Halecat booking rules, usual stay prices and closed dates. Changes show on the websites within about a minute, with no developer or redeploy. The JSON files remain the defaults; "Go back to the defaults" clears the changes.
+- Customers: everyone who has booked or ordered, matched on email, with what they have paid.
+- Exports: the cash book (every payment by date received) and the records list (amount, paid, balance) as CSV, defaulting to the current UK tax year.
+- Team (owner only): add people, choose which businesses they see, reset passwords, switch accounts off. Activity (owner only): who did what, newest first.
+
+Money is held in pence. Takings are reported by the date money was received, not the date of the booking, so they reconcile to the bank and Stripe payouts. Balance = agreed amount less payments.
+
+Resilience: with the database connected, a website booking request or firewood order is saved before the email is sent. If the email fails, the request is still in the backend, so nothing is lost. Paid Stripe orders are filed once per Stripe session, however many times Stripe repeats the event. Without the database the websites work exactly as before, by email.
+
+### Setting it up
+
+1. In Vercel: Storage, Create, Upstash for Redis (from the Marketplace, free tier is enough), connect it to this project. That sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`. Choose the London (eu-west-2) or Ireland region.
+2. On any computer with Node: `npm run hash-password`. Type the owner password when asked. It prints two lines.
+3. In Vercel, Project, Settings, Environment Variables, add:
+
+| Variable | What it is |
+|---|---|
+| `ESTATE_OWNER_EMAIL` | The owner's sign-in email. This account always works, even with an empty database. |
+| `ESTATE_OWNER_NAME` | Optional. Shown in the backend. |
+| `ESTATE_OWNER_PASSWORD_HASH` | The first line from `npm run hash-password`. The password itself is never stored. |
+| `ESTATE_SESSION_SECRET` | The second line. Changing it signs everyone out. |
+
+4. Redeploy, open witherslackestate.co.uk/admin/, sign in, and add the team under Team (for example Elaine with Halecat only, the woodyard with Woodlands only).
+
+The Resend and Stripe variables above are still needed for emails and card payments.
+
+### Security
+
+- Passwords are stored as scrypt hashes. Sessions are signed cookies (HttpOnly, Secure, SameSite=Strict) lasting 12 hours. Changing someone's access or password, or switching them off, signs them out at once.
+- Every change needs a header other websites cannot send, so a link or form elsewhere cannot act on the backend.
+- Sign-in is limited to 8 tries per 15 minutes per address. Add the Vercel Firewall rate limit on `/api/` as well.
+- `/admin/` is excluded from search engines and cannot be framed by another site.
+- Customer personal data now sits in the database as well as the inboxes. List it in the estate's privacy notice and record of processing. The owner can delete a record (Delete record) to meet a data deletion request; cancel rather than delete for ordinary changes, so the history and cash book stay complete.
+
+### Locally
+
+`npm run dev` uses a file database at `.data/estate.json` and keeps documents in `.data/docs` (both ignored by git). It sends the same security headers as production, so a screen that would be blocked live is blocked locally too. Set `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` in the shell, then open http://localhost:8000/admin/. `npm test` covers the records, money, settings, sign-in, the admin API and every estate register.
+
+## Estate registers (/admin/#/estate)
+
+The estate itself, alongside the three trading businesses: property, tenancies and rent, compliance, grants, and people. Same sign-in, same database. Give someone the "Estate registers" area on the Team screen for property, compliance and grants, and the "People register" area for staff records. Owners see everything.
+
+| Register | What it holds | What it works out |
+|---|---|---|
+| Properties | Every dwelling, farm, field, unit and sporting right, with title number, value and valuation source | Occupied or vacant, current tenant, rent a year, rent lost on vacant dwellings |
+| Tenancies | Tenant, type (AST, regulated, service, 1954 Act in or out, FBT, 1986 Act, licence, long lease), rent, dates, deposit, staff housing | Arrears from the date receipts are recorded, next rent due, review and break dates, FBT notice deadline, legal warnings by tenancy type (Renters' Rights Act 2025, Rent Act, 1954 Act security of tenure) |
+| Rent received | Each payment against a tenancy | Feeds arrears and the rent roll |
+| Certificates | Gas, EICR, EPC, deposit protection, alarms, legionella, right to rent, fire risk, PAT, asbestos, oil tank | Expiry from the legal interval when only the issue date is known, with the regulation quoted |
+| Obligations | Every other dated duty: HMRC conditional exemption report, insurance renewal, loan, legal cases, planning deadlines | Repeating items roll forward when marked done |
+| Grants | Countryside Stewardship, HLS, SFI, RHI, FiPL, apprenticeships: agreement number, dates, payments, commitments, capital works | Payment gaps between an agreement and its successor, expected against received, income by year for ten years |
+| People and tickets | Role, business, employment type, contract held, right-to-work check, chainsaw, PA1/PA6, first aid and other tickets | Missing contracts and right-to-work checks, tickets expiring |
+
+Screens: Overview (one card per register and the next three months), Calendar (every dated obligation from every register, overdue first), Gaps (each let property with the certificates missing or expired), Rent roll, Grant income, Team chart, and Import.
+
+Rules that matter:
+
+- Arrears are only worked out from a tenancy's "Receipts recorded from" date. Before that the register has no evidence either way and says nothing, so it never reports rent as unpaid just because older receipts were never entered.
+- Records loaded from old documents carry "To confirm" until someone checks them.
+- Payroll stays in the payroll software. The people register holds no addresses, NI numbers, pay or health data.
+- Archive rather than delete, so the history stays complete. Only the owner can delete.
+
+### Second round: risk, evidence, money and the map
+
+| Area | What it does |
+|---|---|
+| Repairs and inspections | Every repair with reported, acknowledged, investigated, made safe, started and completed dates. Deadlines in working days (England and Wales bank holidays): hazards such as damp and mould follow Awaab's Law timings as the Renters' Rights Act 2025 extends them to private renting (constants in repairs.js, commencement still to be set by regulations); routine repairs 28 days. Inspections every six months for let dwellings, rolling forward when marked done. Repairs board for the weekly meeting. A printable disrepair timeline for any property: the evidence a landlord needs to defend a claim. |
+| Grant evidence | Dated records of the work each Countryside Stewardship commitment pays for (what, where, how much, who, photos), with a coverage grid by agreement year: covered, at risk, gap. A commitment must use the agreement's own wording. |
+| Insurance | Every policy, its sections, sums insured, renewal, the properties and businesses it covers. Gaps: properties on no policy, businesses with staff but no employers' liability (Employers' Liability (Compulsory Insurance) Act 1969), businesses with property owner's cover only. |
+| Risks and decisions | Risk register scored likelihood x impact on a 5 x 5 heat map, each risk tied to a live figure from the registers (arrears, compliance gaps, repairs overdue, grant and evidence gaps, insurance gaps). Board decisions log with owners and dates. Printable board pack drawn from every register. |
+| Xero | Connect once (owner). Receipts from the bank feed are matched to tenancies and grants, never on amount alone; accept, assign or ignore each one. Draft rent invoices for commercial lets with the right VAT treatment (never approved or sent from here). Profit and loss by business using a Xero tracking category. |
+| VAT and notices | Option to tax on commercial property (dwellings cannot be opted), VAT on rent, net, VAT and gross on the rent roll. Section 13 rent increase figures with the earliest valid start date (52 weeks since the last increase, notice period, two months under the Renters' Rights Act); the prescribed form itself must still be used. Rent statements and a polite first arrears letter. |
+| Documents | One SharePoint folder per property; a check lists properties, certificates and leases with no document linked. |
+| Map | /admin/#/map. Every property on OpenStreetMap, coloured by occupancy, compliance, repairs or kind, with field boundaries. "Find positions from postcodes" places pins approximately (postcodes.io); "Edit positions" lets you drag each pin to the exact spot. No map library or paid service. |
+
+### Third round: land, leases, rent reviews and documents
+
+| Area | What it does |
+|---|---|
+| Land and woodland | Land parcel register with real boundaries: RPA field parcels, woodland compartments, moss, nature reserve. Hectares measured from the boundary and checked against the RPA figure. Land use, woodland management, felling licence and woodland plan expiry, designations (SSSI and others), the tenancy that farms it and the grants on it. Import GeoJSON or KML from the Rural Payments service, QGIS, Google Earth, PT Mapper or Avenza; British National Grid is converted automatically. Load the RPA parcels first, then the woodland compartments. |
+| Map | Land drawn under the property pins, coloured by land use, holding (each tenant a colour, in hand hatched), grant agreement or woodland compartment. Draw a parcel or reshape one on the map. Hectares shown for what is on screen. |
+| Lease schedule | Every commercial, farm and sporting letting: term, expiry, breaks and notice dates, review cycle and basis, repairing terms, service charge, deposit, 1954 Act status and the section 25 window. Next review worked out from the cycle; FBT statutory reviews with their 12 to 24 month notice window; 1986 Act reviews. WAULT to expiry and to break, a ten year timeline and passing rent by year. CSV for the valuer or the bank. |
+| Rent reviews | For every tenancy: what rule applies (section 13, fair rent, FBT and 1986 Act statutory review, lease clause, staff housing policy), the earliest date a rise can start and the date notice must be served by, and the gap to market rent. Propose rises in bulk by percentage, index or to market, preview the total, then track each one through served, agreed, challenged and determined until the new rent is applied. |
+| Documents | Upload leases, certificates, plans and photos onto any record; open them only through the signed-in backend, with every download logged. A person can only open a document if they can see every record it is attached to. Searchable library and documents expiring soon. Files are kept in the estate's SharePoint site (preferred) or encrypted in Vercel Blob. Up to 3.2 MB through the backend; larger files go straight to SharePoint. |
+
+SharePoint for documents: register an app in Entra (App registrations, New), give it the Microsoft Graph application permission `Sites.Selected` and grant admin consent, then grant that app write access to the estate site only (Graph: `POST /sites/{site-id}/permissions`). Find the document library's drive id with `GET /sites/{site-id}/drives`. Set `SHAREPOINT_TENANT_ID`, `SHAREPOINT_CLIENT_ID`, `SHAREPOINT_CLIENT_SECRET`, `SHAREPOINT_DRIVE_ID` and optionally `SHAREPOINT_FOLDER` in Vercel. Using `Sites.Selected` keeps the backend out of every other SharePoint site, including client files. Without SharePoint, set `BLOB_READ_WRITE_TOKEN` and `DOCS_KEY` (kept in a password manager: documents cannot be opened without it).
+
+### Tenant cases, communications and planned maintenance
+
+| Area | What it does |
+|---|---|
+| Cases | Anything a tenant raises or the estate handles with a tenant: repairs, damp and mould, complaints, neighbour disputes, noise, rent and deposit queries, alterations and pets requests, access, safety, end of tenancy. Response targets in working days (acknowledge within 2, emergencies the same day; update every 10; complaints answered in writing within 20). A repair or damp case creates and links its entry in the repairs log, so the Awaab's Law deadlines run alongside the conversation. Case board, and a printable case history for solicitors or a tribunal. |
+| Communications | Every call, email, letter, text, visit and note, in or out, dated and timed, with any promise made and when it is due. Entries cannot be changed after 24 hours; corrections are logged as new entries. Emails to the tenant go from templates (received, appointment, update, investigation summary, completed, closing) and are logged word for word with Resend's message id. Each tenancy and property shows its full contact history. Tenancies hold the tenant's email, phone and preferred contact. |
+| Planned maintenance | Recurring jobs per property (boiler and oil services, chimney sweep, gutters, septic tank, legionella, fire alarm, tree safety survey, decoration and more) with cycle, preferred season, contractor and budget. Jobs required by law are flagged first. Due jobs are raised as work orders; marking one done rolls the plan forward and prompts for the certificate or a follow-up repair. Budget against actual spend by year and a five year forward plan. Standard sets for a let cottage, holiday let, commercial unit, farmhouse with private drainage, and woodland and estate. |
+
+Optional settings: `ESTATE_REPLY_TO` (where tenant replies go), `ESTATE_OFFICE_PHONE` (shown in emails), `ESTATE_LANDLORD_OMBUDSMAN` (named in complaint letters once the private landlord ombudsman exists).
+
+### Team and access
+
+Each person has their own sign-in and a role. Owners see and change everything and manage the team. Members have a permission for each of eleven groups, set to none, view or edit: Halecat bookings, Firewood, Orchards shop, Lettings (properties, tenancies, rent reviews, leases, cases and communications), Maintenance (repairs, inspections, planned maintenance), Compliance (certificates, obligations, insurance), Land, Grants, Finance (rent received, Xero, takings, customers, exports), Governance (risks, decisions, board pack) and People (staff records). The server enforces it on every request; menus show only what the person can use. A document opens only for someone who can view every record it is attached to.
+
+Ready-made roles fill in the grid and can then be adjusted: estate manager, lettings, maintenance, grants officer, woodyard, Halecat, Orchards, accountant (view only), board (view everything except staff records) and HR.
+
+Invite people from the Team screen: they get an email with a link valid for 72 hours, set their own password and then two-step sign-in, which is required for everyone unless the owner turns it off. If email is not set up yet, the Team screen shows the link to pass on privately. The Team screen shows each person's last sign-in and flags anyone who has never signed in or has not signed in for 90 days, so unused accounts can be switched off. Accounts made before this change keep the access they had.
+
+### Security and backups
+
+- Two-step sign-in: each person can turn it on under their name (Microsoft or Google Authenticator), with eight one-off recovery codes. The owner can require it for everyone on the Team screen, and reset it for someone who loses their phone.
+- Forgotten password: a single-use link by email, valid 30 minutes. The owner account set in Vercel changes its password with `npm run hash-password`.
+- Backups: every night at 02:30 the whole database is encrypted and saved to Vercel Blob, kept 90 days. The owner can download a copy or restore one from the Backups screen (type RESTORE to confirm; a safety copy is taken first). For large files: `node scripts/restore.js <file> --dry-run`, then without `--dry-run`.
+
+### Going live: settings in Vercel
+
+| Variable | Needed for |
+|---|---|
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Database (Storage, Upstash for Redis, London or Ireland) |
+| `ESTATE_OWNER_EMAIL`, `ESTATE_OWNER_PASSWORD_HASH`, `ESTATE_SESSION_SECRET`, `ESTATE_OWNER_NAME` | Sign-in (`npm run hash-password`) |
+| `RESEND_API_KEY`, `ESTATE_FROM_EMAIL` | Customer emails, password resets, weekly digest |
+| `CRON_SECRET` | Weekly digest and nightly backup |
+| `ESTATE_DIGEST_TO` | Who gets the Monday compliance email |
+| `BLOB_READ_WRITE_TOKEN` | Nightly backups (connect a Vercel Blob store) |
+| `BACKUP_KEY` | Encrypts backups. 16+ characters. Keep a copy outside Vercel (a password manager), or the backups cannot be opened. |
+| `ESTATE_ADMIN_URL` | Optional. Address used in reset links, default https://witherslackestate.co.uk |
+| `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET` | Xero link. Create a Web app at developer.xero.com with redirect `https://witherslackestate.co.uk/api/estate/?r=xerocallback`. Optional: `XERO_REDIRECT_URI`, `XERO_SCOPES`, `XERO_RENT_ACCOUNT` (default 200), `XERO_TRACKING_CATEGORY` (the category that splits the businesses) |
+| `ESTATE_LANDLORD_NAME`, `ESTATE_LANDLORD_ADDRESS` | Optional. Landlord details on notices and letters |
+
+Then: sign in, turn on two-step sign-in, require it for everyone, add Laura, Kate and Minnie with only the areas they need, import the confirmed data, and run "Find positions from postcodes" on the map.
+
+### Loading the estate's data
+
+Import screen: choose a register, download its template or paste a spreadsheet saved as CSV, press Check to see every error without saving, then Import. Nothing is saved if any row has an error. Column headings can be the field names or the labels; money can be "£6,480.00"; dates can be 15/11/2019; a tenancy's property can be the property's name.
+
+Import in this order: properties, tenancies, certificates, grants, obligations, people, tickets. Tenant and staff data is personal data: load it through the Import screen, never commit it to this repository.
+
+### Weekly compliance email
+
+Every Monday at 07:00 Vercel calls the digest (see `crons` in vercel.json): overdue and due items and the number of compliance gaps. Set in Vercel:
+
+| Variable | What it is |
+|---|---|
+| `CRON_SECRET` | Any long random string. Vercel sends it with the scheduled call; nothing else can trigger the email. |
+| `ESTATE_DIGEST_TO` | Who receives it, comma separated, for example the estate office and the owner. |
+| `ESTATE_FROM_EMAIL` | Optional sender, for example `Witherslack Hall Estate <office@witherslackestate.co.uk>`. |
+
+### For developers
+
+Each register is declared once as a list of fields in `api/_lib/estate/<module>.js`; `api/_lib/estate/core.js` turns that into checked records with notes and history, and `assets/js/estate-ui.js` draws the lists and forms from the same declaration. A module adds only its own rules (`derive`, `obligations`, `summary`, `routes`) and screens (`assets/js/estate-<module>.js`). The module contract is at the top of core.js. Field keys `id`, `notes`, `history`, `archived`, `createdAt` and `updatedAt` are reserved.
+
 ## Before launch
 
 - Confirm `witherslackestate.co.uk` is the right domain for the estate home (it matches the estate office email). If not, change it in `scripts/sync.py` and re-run.
@@ -169,3 +326,7 @@ python3 scripts/rename_preview.py orchards "Halecat Orchards"
 ```
 
 This writes `previews/halecat-orchards/`, open it at http://localhost:8000/previews/halecat-orchards/. Two tags in the top right switch the whole page between the current and the new name. It carries a "Preview only" banner and is hidden from search engines. Email addresses and social links keep the current name, because changing those means new accounts.
+
+## Orchards name comparison (this branch only)
+
+The `claude/dreamy-johnson-h5xvv2` branch adds `assets/js/name-switch.js` to every page: two tags in the top right switch every mention between Witherslack Orchards and Halecat Orchards, and the choice is remembered while moving between the sites. It is for showing the family the two options and must not be merged to `main`.

@@ -3,8 +3,13 @@
 // the same rules the form showed, emailed to the woodyard (reply goes straight
 // to the customer), and acknowledged to the customer. Nothing is charged here:
 // the team calls back to arrange delivery and takes payment then.
+//
+// With the estate database connected the order is also saved, so it shows in
+// the backend at /admin/ even if the email fails.
 
-const config = require("../woodlands/firewood.json");
+const settings = require("./_lib/settings");
+const { store, isStoreConfigured } = require("./_lib/store");
+const Records = require("./_lib/records");
 const Firewood = require("../assets/js/firewood");
 const { sendEmail, isEmailConfigured, isValidEmail } = require("./_lib/email");
 const { tooMany } = require("./_lib/limit");
@@ -53,6 +58,7 @@ module.exports = async (req, res) => {
     return res.status(429).json({ error: `That's a few orders in a row. Please ring us on ${PHONE}.` });
   }
 
+  const config = await settings.load("woodlands");
   const order = {
     product: str(body.product, 20),
     bags: Number.parseInt(body.bags, 10),
@@ -78,17 +84,40 @@ module.exports = async (req, res) => {
   if (order.method === "delivery" && !address) return res.status(400).json({ error: "Please give us the delivery address." });
   if (order.product === "cut" && !length) return res.status(400).json({ error: "Please tell us the log length you need." });
 
-  if (!isEmailConfigured()) {
+  const emailReady = isEmailConfigured();
+  if (!emailReady && !isStoreConfigured()) {
     console.error("Firewood order dropped: RESEND_API_KEY is not set");
     return res.status(503).json({ error: `Online ordering isn't switched on yet. Please ring us on ${PHONE}.` });
   }
+
+  let saved = null;
+  if (isStoreConfigured()) {
+    try {
+      saved = Records.create(
+        "firewood",
+        {
+          customer: { name, email, phone },
+          details: { ...order, postcode: q.postcode ? q.postcode.postcode : "", address, length, notes, reminder },
+          amount: q.total !== null ? Math.round(q.total * 100) : null,
+        },
+        config,
+        { source: "website" }
+      );
+      await store.put("firewood", saved);
+    } catch (err) {
+      console.error("Firewood order not saved", err);
+      saved = null;
+      if (!emailReady) return res.status(502).json({ error: `We couldn't send that just now. Please ring us on ${PHONE}.` });
+    }
+  }
+  if (!emailReady) return res.status(200).json({ ok: true, ref: saved.id });
 
   const what = `${q.bags} ${q.bags === 1 ? "bag" : "bags"} of ${q.item.label.toLowerCase()}`;
   const delivery = Firewood.deliveryText(config, q);
   const price = q.total !== null ? Firewood.money(q.total) : "to confirm when we call";
 
   const lines = [
-    "New firewood order from the website.",
+    saved ? `New firewood order from the website, reference ${saved.id}.` : "New firewood order from the website.",
     "",
     `Order: ${what}`,
     order.product === "cut" ? `Log length: ${length}` : null,
@@ -118,6 +147,7 @@ module.exports = async (req, res) => {
     });
   } catch (err) {
     console.error("Firewood order email failed", err);
+    if (saved) return res.status(200).json({ ok: true, ref: saved.id });
     return res.status(502).json({ error: `We couldn't send that just now. Please ring us on ${PHONE}.` });
   }
 
@@ -146,5 +176,5 @@ module.exports = async (req, res) => {
     reminder ? addToReminders(email, name) : Promise.resolve(),
   ]).then((results) => results.forEach((r) => r.status === "rejected" && console.error("Firewood follow-up failed", r.reason)));
 
-  return res.status(200).json({ ok: true });
+  return res.status(200).json({ ok: true, ref: saved ? saved.id : undefined });
 };

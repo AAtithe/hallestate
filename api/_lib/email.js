@@ -21,6 +21,9 @@ async function sendEmail({ to, replyTo, subject, text, from }) {
     const detail = await res.text().catch(() => "");
     throw new Error(`Resend HTTP ${res.status}: ${detail.slice(0, 200)}`);
   }
+  // Resend's message id: kept with logged emails as proof of sending.
+  const data = await res.json().catch(() => ({}));
+  return (data && data.id) || null;
 }
 
 // Catches the mistakes people actually make in a form field without trying to

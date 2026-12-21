@@ -171,6 +171,9 @@ def vercel_config():
                 "permanent": True,
             })
         rewrites.append({"source": "/assets/:path*", "has": host_match, "destination": "/assets/:path*"})
+        if key == "estate":
+            # The estate backend lives on the estate domain only.
+            rewrites.append({"source": "/admin/:path*", "has": host_match, "destination": "/admin/:path*"})
         rewrites.append({"source": "/api/:path*", "has": host_match, "destination": "/api/:path*"})
         rewrites.append({"source": "/:path*", "has": host_match, "destination": f"/{key}/:path*"})
     # Previews and any unmatched host land on the estate home.
@@ -181,7 +184,23 @@ def vercel_config():
         "destination": "/estate/",
         "permanent": False,
     })
-    return {"cleanUrls": True, "trailingSlash": True, "redirects": redirects, "rewrites": rewrites}
+    headers = [{
+        "source": "/admin/:path*",
+        "headers": [
+            {"key": "X-Robots-Tag", "value": "noindex, nofollow"},
+            {"key": "X-Frame-Options", "value": "DENY"},
+            {"key": "Referrer-Policy", "value": "same-origin"},
+            {"key": "Cache-Control", "value": "no-store"},
+            {"key": "Content-Security-Policy", "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self' https://*.sharepoint.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"},
+        ],
+    }]
+    # Monday 07:00 UTC: the estate compliance digest (needs CRON_SECRET and ESTATE_DIGEST_TO).
+    # 02:30 UTC daily: snapshot of the whole database to Vercel Blob (needs BLOB_READ_WRITE_TOKEN).
+    crons = [
+        {"path": "/api/estate/?r=digest", "schedule": "0 7 * * 1"},
+        {"path": "/api/admin/?r=backup", "schedule": "30 2 * * *"},
+    ]
+    return {"cleanUrls": True, "trailingSlash": True, "crons": crons, "headers": headers, "redirects": redirects, "rewrites": rewrites}
 
 
 def main():
