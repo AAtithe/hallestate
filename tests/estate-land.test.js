@@ -289,6 +289,352 @@ test("land summary: use, holdings with rent per hectare, grants, woodland, desig
   assert.match(oldParcel._flag, /Tenancy ended/);
 });
 
+// --------------------------------------------------------------------------
+// Shapefile encoders, written here so the reader is tested against files
+// built byte by byte from the published layouts.
+// --------------------------------------------------------------------------
+
+const zlib = require("zlib");
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// entries: [{ name, data: Buffer, deflate?, flags?, size? }]. opts.count
+// overrides the entry count in the end record (for the ZIP64 refusal).
+function makeZip(entries, opts = {}) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, "utf8");
+    const comp = e.deflate ? zlib.deflateRawSync(e.data) : e.data;
+    const method = e.deflate ? 8 : 0;
+    const size = e.size !== undefined ? e.size : e.data.length;
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(e.flags || 0, 6);
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(crc32(e.data), 14);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(size, 22);
+    lh.writeUInt16LE(name.length, 26);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(e.flags || 0, 8);
+    ch.writeUInt16LE(method, 10);
+    ch.writeUInt32LE(crc32(e.data), 16);
+    ch.writeUInt32LE(comp.length, 20);
+    ch.writeUInt32LE(size, 24);
+    ch.writeUInt16LE(name.length, 28);
+    ch.writeUInt32LE(offset, 42);
+    locals.push(lh, name, comp);
+    central.push(ch, name);
+    offset += 30 + name.length + comp.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(opts.count !== undefined ? opts.count : entries.length, 8);
+  end.writeUInt16LE(opts.count !== undefined ? opts.count : entries.length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+// shapes: null, or a list of rings of [x, y] (closed). type 5 polygons, or
+// 1 for points (each shape one [x, y]).
+function makeShp(shapes, type = 5) {
+  const recs = shapes.map((rings, i) => {
+    let content;
+    if (rings === null) {
+      content = Buffer.alloc(4);
+      content.writeInt32LE(0, 0);
+    } else if (type === 1) {
+      content = Buffer.alloc(20);
+      content.writeInt32LE(1, 0);
+      content.writeDoubleLE(rings[0], 4);
+      content.writeDoubleLE(rings[1], 12);
+    } else {
+      const pts = rings.flat();
+      content = Buffer.alloc(44 + 4 * rings.length + 16 * pts.length);
+      content.writeInt32LE(type, 0);
+      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+      [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].forEach((v, k) => content.writeDoubleLE(v, 4 + 8 * k));
+      content.writeInt32LE(rings.length, 36);
+      content.writeInt32LE(pts.length, 40);
+      let at = 0;
+      rings.forEach((r, k) => { content.writeInt32LE(at, 44 + 4 * k); at += r.length; });
+      const base = 44 + 4 * rings.length;
+      pts.forEach((p, k) => { content.writeDoubleLE(p[0], base + 16 * k); content.writeDoubleLE(p[1], base + 16 * k + 8); });
+    }
+    const head = Buffer.alloc(8);
+    head.writeInt32BE(i + 1, 0);
+    head.writeInt32BE(content.length / 2, 4);
+    return Buffer.concat([head, content]);
+  });
+  const body = Buffer.concat(recs);
+  const header = Buffer.alloc(100);
+  header.writeInt32BE(9994, 0);
+  header.writeInt32BE((100 + body.length) / 2, 24);
+  header.writeInt32LE(1000, 28);
+  header.writeInt32LE(type, 32);
+  return Buffer.concat([header, body]);
+}
+
+// rows: [{ FIELD: "value" }]; every field text, 60 wide. deleted: row indexes.
+function makeDbf(fields, rows, encoding = "latin1", deleted = []) {
+  const W = 60;
+  const headerLen = 32 + 32 * fields.length + 1;
+  const recordLen = 1 + W * fields.length;
+  const head = Buffer.alloc(headerLen);
+  head[0] = 3;
+  head.writeUInt32LE(rows.length, 4);
+  head.writeUInt16LE(headerLen, 8);
+  head.writeUInt16LE(recordLen, 10);
+  fields.forEach((f, i) => {
+    head.write(f, 32 + 32 * i, 10, "latin1");
+    head[32 + 32 * i + 11] = "C".charCodeAt(0);
+    head[32 + 32 * i + 16] = W;
+  });
+  head[headerLen - 1] = 0x0d;
+  const recs = rows.map((r, i) => {
+    const b = Buffer.alloc(recordLen, 0x20);
+    b[0] = deleted.includes(i) ? 0x2a : 0x20;
+    fields.forEach((f, k) => b.write(String(r[f] ?? ""), 1 + W * k, W, encoding));
+    return b;
+  });
+  return Buffer.concat([head, ...recs, Buffer.from([0x1a])]);
+}
+
+const PRJ_BNG = 'PROJCS["British_National_Grid",GEOGCS["GCS_OSGB_1936",DATUM["D_OSGB_1936",SPHEROID["Airy_1830",6377563.396,299.3249646]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],UNIT["Meter",1.0]]';
+const PRJ_WGS = 'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]';
+
+// A clockwise (outer) square of side d with its south-west corner at x, y,
+// and an anticlockwise one for a hole.
+const cw = (x, y, d) => [[x, y], [x, y + d], [x + d, y + d], [x + d, y], [x, y]];
+const ccw = (x, y, d) => cw(x, y, d).reverse();
+
+function bngLayer() {
+  const E0 = 343000, N0 = 485000;
+  const shapes = [
+    [cw(E0, N0, 200), ccw(E0 + 50, N0 + 50, 100)],               // 4 ha less a 1 ha hole
+    [cw(E0 + 300, N0, 100), cw(E0 + 500, N0, 100)],               // two parts, 1 ha each
+    null,                                                         // null shape
+    [cw(E0, N0 + 300, 100)],                                      // in hand
+    [cw(E0 + 300, N0 + 300, 100)],                                // surname
+    [cw(E0 + 500, N0 + 300, 100)],                                // unmatched
+    [cw(E0 - 1000, N0 - 1000, 3000)],                             // the estate outline
+  ];
+  const rows = [
+    { PARCEL_ID: "SD4385 0001", TENANT: "Lowfold Farm", NOTES: "Wet in winter" },
+    { PARCEL_ID: "SD4385 0002", TENANT: "Tom Bell and Ann Dawes" },
+    { PARCEL_ID: "SD4385 0003", TENANT: "Lowfold Farm" },
+    { PARCEL_ID: "SD4385 0004", TENANT: "Woodlands", CONFIRM: "yes" },
+    { PARCEL_ID: "SD4385 0005", TENANT: "Mossfield-Fenwick" },
+    { PARCEL_ID: "SD4385 0006", TENANT: "Greystone Orchard" },
+    { PARCEL_ID: "", TENANT: "Estate Boundary" },
+  ];
+  return { shp: makeShp(shapes), dbf: makeDbf(["PARCEL_ID", "TENANT", "NOTES", "CONFIRM"], rows) };
+}
+
+function bngZip(extra = []) {
+  const { shp, dbf } = bngLayer();
+  return makeZip([
+    { name: "plan/holdings.shp", data: shp, deflate: true },
+    { name: "plan/holdings.dbf", data: dbf, deflate: true },
+    { name: "plan/holdings.prj", data: Buffer.from(PRJ_BNG) },
+    { name: "plan/holdings.shx", data: Buffer.alloc(100) },
+    ...extra,
+  ]);
+}
+
+test("shapefile reader: zip, polygons with holes, multipart, null shapes, dBase and projection", () => {
+  const src = L.readShapefile({ dataBase64: bngZip().toString("base64") });
+  assert.equal(src.format, "shapefile");
+  assert.equal(src.crs, "bng");
+  assert.equal(src.layer, "holdings");
+  assert.equal(src.features.length, 7);
+  const [holed, multi, nul] = src.features;
+  assert.equal(holed.geometry.type, "Polygon");
+  assert.equal(holed.geometry.coordinates.length, 2, "outer ring and its hole");
+  assert.equal(holed.properties.TENANT, "Lowfold Farm");
+  assert.equal(holed.properties.NOTES, "Wet in winter");
+  assert.equal(multi.geometry.type, "MultiPolygon");
+  assert.equal(multi.geometry.coordinates.length, 2);
+  assert.equal(nul.geometry, null);
+  assert.match(nul.skip, /null shape/);
+  // The hole comes off the area: 4 ha less 1 ha, within the grid scale.
+  const g = L.normaliseGeometry(holed.geometry, { project: L.bngToWgs84 });
+  assert.ok(Math.abs(L.hectares(g) - 3) < 0.03, String(L.hectares(g)));
+
+  // Holes go to the outer ring that holds them, whatever the order.
+  const two = L.ringsToGeometry([ccw(10.5, 0.5, 0.2), cw(0, 0, 2), cw(10, 0, 2), ccw(0.5, 0.5, 0.5)]);
+  assert.equal(two.type, "MultiPolygon");
+  assert.deepEqual(two.coordinates.map((p) => p.length), [2, 2]);
+  assert.deepEqual(two.coordinates[1][1][0], [10.5, 0.5]);
+
+  assert.equal(L.projectionFromPrj(PRJ_BNG), "bng");
+  assert.equal(L.projectionFromPrj(PRJ_WGS), "wgs84");
+  assert.equal(L.projectionFromPrj('PROJCS["WGS_1984_Web_Mercator_Auxiliary_Sphere",GEOGCS["GCS_WGS_1984"]]'), "mercator");
+  assert.equal(L.projectionFromPrj('PROJCS["ETRS89_UTM_zone_30N"]'), null);
+});
+
+test("shapefile reader: stored entries, UTF-8 attributes, deleted rows, layer choice and refusals", () => {
+  const lng = -2.87, lat = 54.25;
+  const shp = makeShp([[cw(lng, lat, 0.004)], [cw(lng + 0.01, lat, 0.004)]]);
+  const dbf = makeDbf(["NAME", "HOLDING"], [{ NAME: "Hëlm Close", HOLDING: "Fields" }, { NAME: "Gone", HOLDING: "Fields" }], "utf8", [1]);
+  const points = makeShp([[lng, lat], [lng, lat + 0.001], [lng, lat + 0.002]], 1);
+  const zip = makeZip([
+    { name: "wgs/fields.shp", data: shp },
+    { name: "wgs/fields.dbf", data: dbf },
+    { name: "wgs/fields.prj", data: Buffer.from(PRJ_WGS) },
+    { name: "wgs/fields.cpg", data: Buffer.from("UTF-8") },
+    { name: "wgs/gates.shp", data: points },
+    { name: "__MACOSX/wgs/._fields.shp", data: Buffer.from("junk") },
+  ]);
+  const b64 = zip.toString("base64");
+  const src = L.readShapefile({ dataBase64: b64 });
+  assert.equal(src.crs, "wgs84");
+  assert.equal(src.encoding, "utf8");
+  assert.equal(src.layer, "fields", "the polygon layer, though the points layer has more shapes");
+  assert.deepEqual(src.layers.map((l) => [l.name, l.polygons, l.shapes]).sort(), [["fields", true, 2], ["gates", false, 3]]);
+  assert.equal(src.features[0].properties.NAME, "Hëlm Close");
+  assert.match(src.features[1].skip, /deleted/);
+  // Without a .cpg the table is read as Latin-1.
+  const latin = makeZip([{ name: "a.shp", data: shp }, { name: "a.dbf", data: makeDbf(["NAME"], [{ NAME: "Hëlm" }]) }]);
+  assert.equal(L.readShapefile({ dataBase64: latin.toString("base64") }).features[0].properties.NAME, "Hëlm");
+  // Choosing the points layer is refused with the reason.
+  assert.throws(() => L.readShapefile({ dataBase64: b64, layer: "gates" }), /holds points, not polygons/);
+  assert.throws(() => L.readShapefile({ dataBase64: b64, layer: "roads" }), /no layer "roads".*fields, gates/);
+
+  const refuse = (buf, re) => assert.throws(() => L.readShapefile({ dataBase64: buf.toString("base64") }), re);
+  refuse(Buffer.from("not a zip at all, just text"), /not a zipped shapefile/);
+  refuse(makeZip([{ name: "a.shp", data: shp, flags: 1 }]), /encrypted/);
+  refuse(makeZip(Array.from({ length: 51 }, (_, i) => ({ name: `f${i}.txt`, data: Buffer.from("x") }))), /51 files/);
+  refuse(makeZip([{ name: "a.shp", data: shp, size: 21 * 1024 * 1024 }]), /more than 20 MB/);
+  refuse(makeZip([{ name: "a.shp", data: shp }], { count: 0xffff }), /ZIP64/);
+  refuse(makeZip([{ name: "a.txt", data: Buffer.from("hello") }]), /No \.shp file.*a\.txt/);
+  refuse(makeZip([{ name: "a.shp", data: shp, size: shp.length + 5 }]), /not the size/);
+  refuse(makeZip([{ name: "a.shp", data: shp, deflate: true, size: 10 }]), /could not be unpacked|not the size/);
+  refuse(bngZip().subarray(0, 200), /not a zip file|cut short|damaged/);
+  // A lone .shp is taken, with no attributes.
+  assert.equal(L.readShapefile({ dataBase64: shp.toString("base64") }).features.length, 2);
+});
+
+test("holding labels match tenancies: exact, ampersand, property, surname, in hand, unmatched", () => {
+  const properties = [{ id: "PR-1", name: "Lowfold Farm" }, { id: "PR-2", name: "Beck Cottage" }];
+  const tenancies = [
+    { id: "TN-A", property: "PR-1", tenant: "Ruth Ashby", status: "current" },
+    { id: "TN-B", property: "PR-2", tenant: "Tom Bell & Ann Dawes", status: "current" },
+    { id: "TN-C", property: "PR-2", tenant: "Jo Fenwick", status: "current" },
+    { id: "TN-D", property: "PR-2", tenant: "Sam Ashby", status: "ended" },
+  ];
+  const m = L.tenancyMatcher(tenancies, properties, "2026-12-22");
+  assert.deepEqual([m("Ruth Ashby").quality, m("Ruth Ashby").tenancy], ["exact", "TN-A"]);
+  assert.deepEqual([m("Lowfold").quality, m("Lowfold").tenancy], ["exact", "TN-A"], "property name, without Farm");
+  assert.deepEqual([m("Tom Bell and Ann Dawes").quality, m("Tom Bell and Ann Dawes").tenancy], ["exact", "TN-B"]);
+  assert.deepEqual([m("Lowfold Farm SCF").quality, m("Lowfold Farm SCF").tenancy], ["likely", "TN-A"]);
+  assert.deepEqual([m("Mossfield-Fenwick").quality, m("Mossfield-Fenwick").tenancy], ["likely", "TN-C"]);
+  // Ashby is Ruth's alone: Sam's tenancy has ended.
+  assert.equal(m("Low Intake - Ashby").tenancy, "TN-A");
+  // A different first name is a different person, even with the only Fenwick.
+  assert.equal(m("Paul Fenwick").quality, "none");
+  assert.equal(m("Woodlands").quality, "in-hand");
+  assert.equal(m("In hand").quality, "in-hand");
+  assert.equal(m("Greystone Orchard").quality, "none");
+  // Beck Cottage has two live tenancies: not guessed.
+  const beck = m("Beck Cottage");
+  assert.equal(beck.quality, "none");
+  assert.match(beck.note, /more than one/);
+  assert.equal(m("TN-C").tenancy, "TN-C");
+});
+
+test("shapefile import: dry run shows matches, commit links tenancies and keeps the plan label", async () => {
+  const farm = await add("properties", { name: "Lowfold Farm", kind: "farm" });
+  const cot = await add("properties", { name: "Shp Test Cottage", kind: "dwelling" });
+  const lowfold = await add("tenancies", { property: farm.id, tenant: "Ruth Ashby", tenancyType: "fbt", status: "current" });
+  const bell = await add("tenancies", { property: cot.id, tenant: "Tom Bell & Ann Dawes", tenancyType: "ast", status: "current" });
+  const fen = await add("tenancies", { property: cot.id, tenant: "Jo Fenwick", tenancyType: "licence", status: "current" });
+  const dataBase64 = bngZip().toString("base64");
+
+  const dry = await api("landimport", { method: "POST", body: { format: "shapefile", dataBase64 } });
+  assert.equal(dry.status, 200, JSON.stringify(dry.body));
+  const r = dry.body;
+  assert.equal(r.format, "shapefile");
+  assert.equal(r.projection, "bng");
+  assert.equal(r.layer, "holdings");
+  assert.equal(r.mapping.holding, "TENANT");
+  assert.equal(r.mapping.remarks, "NOTES");
+  assert.equal(r.create, 5);
+  assert.equal(r.skipped, 2);
+  assert.ok(r.errors.some((e) => /null shape/.test(e.error)));
+  assert.ok(r.errors.some((e) => /outline of the estate/.test(e.error)));
+  assert.deepEqual(r.matched, { exact: 2, likely: 1, inHand: 1, none: 1, noLabel: 0 });
+  const row = (pid) => r.preview.find((p) => p.parcelId === pid);
+  assert.deepEqual([row("SD4385 0001").match, row("SD4385 0001").tenancy, row("SD4385 0001").holding], ["exact", lowfold.id, "Lowfold Farm"]);
+  assert.equal(row("SD4385 0001").remarks, "Wet in winter");
+  assert.equal(row("SD4385 0002").tenancy, bell.id);
+  assert.equal(row("SD4385 0005").tenancy, fen.id);
+  assert.equal(row("SD4385 0005").match, "likely");
+  assert.equal(row("SD4385 0004").inHand, true);
+  assert.equal(row("SD4385 0004").toConfirm, true);
+  assert.equal(row("SD4385 0006").match, "none");
+  assert.equal(r.holdings.find((h) => h.holding === "Greystone Orchard").match, "none");
+  assert.ok(Math.abs(row("SD4385 0001").areaHa - 3) < 0.03);
+
+  // Auto-detected from dataBase64 alone, and everything marked to confirm.
+  const done = await api("landimport", { method: "POST", body: { dataBase64, commit: true, toConfirm: true } });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.saved, 5);
+  const list = (await api("list", { query: { reg: "parcels", q: "SD4385" } })).body.records;
+  const rec = (pid) => list.find((p) => p.parcelId === pid);
+  assert.equal(rec("SD4385 0001").tenancy, lowfold.id);
+  assert.equal(rec("SD4385 0001").holding, "Lowfold Farm");
+  assert.equal(rec("SD4385 0001").remarks, "Wet in winter");
+  assert.equal(rec("SD4385 0004").inHand, true);
+  assert.equal(rec("SD4385 0006").tenancy, null);
+  assert.equal(rec("SD4385 0006").holding, "Greystone Orchard");
+  assert.ok(list.every((p) => p.toConfirm));
+
+  // The map labels and colours an unlinked holding by its plan label.
+  const md = (await api("mapdata")).body.parcels;
+  const unl = md.find((p) => p.parcelId === "SD4385 0006");
+  assert.equal(unl.holdingLabel, "Greystone Orchard");
+  assert.ok(/^#/.test(unl.holdingColour));
+  const linked = md.filter((p) => p.tenancy === lowfold.id);
+  assert.equal(linked[0].holdingLabel, "Ruth Ashby");
+  assert.equal(new Set(linked.map((p) => p.holdingColour)).size, 1);
+
+  // Again with the label changed to one that matches nothing: the tenancy
+  // link stays, the label follows the file.
+  const dbf = makeDbf(["PARCEL_ID", "TENANT"], [{ PARCEL_ID: "SD4385 0001", TENANT: "Top Allotment" }]);
+  const again = makeZip([{ name: "a.shp", data: makeShp([[cw(343000, 485000, 200)]]) }, { name: "a.dbf", data: dbf }, { name: "a.prj", data: Buffer.from(PRJ_BNG) }]);
+  const re = await api("landimport", { method: "POST", body: { dataBase64: again.toString("base64"), commit: true } });
+  assert.equal(re.body.update, 1);
+  const after = (await api("item", { query: { reg: "parcels", id: rec("SD4385 0001").id } })).body.record;
+  assert.equal(after.tenancy, lowfold.id);
+  assert.equal(after.holding, "Top Allotment");
+
+  // A chosen holding attribute, one that is not there, and the size limit.
+  const chosen = await api("landimport", { method: "POST", body: { dataBase64, holdingField: "NOTES" } });
+  assert.equal(chosen.body.mapping.holding, "NOTES");
+  assert.equal((await api("landimport", { method: "POST", body: { dataBase64, holdingField: "OWNER" } })).status, 400);
+  const big = await api("landimport", { method: "POST", body: { format: "shapefile", dataBase64: "A".repeat(3 * 1024 * 1024 + 4) } });
+  assert.equal(big.status, 400);
+  assert.match(big.body.error, /over 3 MB/);
+});
+
 test("the land routes need a signed-in user", async () => {
   const handler = require("../api/estate");
   assert.equal((await H.call(handler, { query: { r: "landsummary" } })).status, 401);

@@ -237,6 +237,13 @@ SharePoint for documents: register an app in Entra (App registrations, New), giv
 
 Optional settings: `ESTATE_REPLY_TO` (where tenant replies go), `ESTATE_OFFICE_PHONE` (shown in emails), `ESTATE_LANDLORD_OMBUDSMAN` (named in complaint letters once the private landlord ombudsman exists).
 
+### Tenancy plans on the map
+
+| Area | What it does |
+|---|---|
+| Plan overlays | A surveyor's plan (scan or photo, JPEG or PNG) uploaded to Documents and laid over the live map as a see-through layer. Placed from its printed BNG map centre and scale, then lined up with pins: 3 pins fit it straight, 4 or more also correct a photo taken at an angle. The error at each pin shows in metres; over 15 m is flagged. Opacity and on or off per plan. |
+| Shapefile import | Land import takes a zipped shapefile (or loose .shp, .dbf, .prj), GeoJSON or KML, in British National Grid or WGS84. Each shape's tenant or holding label is matched to a live tenancy (exact, likely or none; never guessed when it fits two), Fields and Woodlands go in hand, and the plan label is kept on the parcel so an unmatched holding still shows on the map, dashed, until someone links it. |
+
 ### Team and access
 
 Each person has their own sign-in and a role. Owners see and change everything and manage the team. Members have a permission for each of eleven groups, set to none, view or edit: Halecat bookings, Firewood, Orchards shop, Lettings (properties, tenancies, rent reviews, leases, cases and communications), Maintenance (repairs, inspections, planned maintenance), Compliance (certificates, obligations, insurance), Land, Grants, Finance (rent received, Xero, takings, customers, exports), Governance (risks, decisions, board pack) and People (staff records). The server enforces it on every request; menus show only what the person can use. A document opens only for someone who can view every record it is attached to.

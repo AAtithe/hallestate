@@ -127,42 +127,123 @@
   // ------------------------------------------------------------------------
 
   var MAX_CHARS = 3 * 1024 * 1024;
-  var MAPPED = [["nameField", "Name from"], ["parcelIdField", "RPA parcel id from"], ["landUseField", "Land use from"], ["compartmentField", "Compartment from"]];
+  // Base64 grows a file by a third, and the request limit is on the encoded size.
+  var MAX_SHAPE_BYTES = Math.floor((MAX_CHARS * 3) / 4) - 1024;
+  var MAPPED = [["nameField", "Name from"], ["parcelIdField", "RPA parcel id from"], ["landUseField", "Land use from"], ["compartmentField", "Compartment from"], ["holdingField", "Holding from"]];
+  var MATCH_LABELS = { exact: "Matched", likely: "Likely match", "in-hand": "In hand", none: "Not matched" };
+  var MATCH_PILLS = { exact: "confirmed", likely: "requested", "in-hand": "confirmed", none: "declined" };
+
+  // Bytes to base64 a slice at a time: one String.fromCharCode over a whole
+  // file overflows the stack, and the slices are a multiple of three bytes
+  // so their base64 joins without padding in the middle.
+  function toBase64(buffer) {
+    var bytes = new Uint8Array(buffer);
+    var out = [];
+    var CHUNK = 3 * 8192;
+    for (var i = 0; i < bytes.length; i += CHUNK) {
+      out.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK))));
+    }
+    return out.join("");
+  }
+
+  function readBuffer(f) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(new Error("The file " + f.name + " could not be read.")); };
+      reader.readAsArrayBuffer(f);
+    });
+  }
+
+  function matchPill(q) {
+    if (!q) return h("span", { class: "muted", text: "-" });
+    return h("span", { class: "pill " + (MATCH_PILLS[q] || ""), text: MATCH_LABELS[q] || q });
+  }
 
   function importPanel() {
     var text = h("textarea", { rows: "6", placeholder: "Paste GeoJSON or KML here, or choose a file" });
     css(text, { width: "100%", fontFamily: "monospace", fontSize: "12px" });
-    var file = h("input", { type: "file", accept: ".geojson,.json,.kml,application/geo+json,application/vnd.google-earth.kml+xml" });
-    var format = A.select("format", [["", "Work it out"], ["geojson", "GeoJSON"], ["kml", "KML"]], "");
+    var file = h("input", { type: "file", multiple: true, accept: ".zip,.shp,.dbf,.prj,.cpg,.geojson,.json,.kml,application/zip,application/geo+json,application/vnd.google-earth.kml+xml" });
+    var format = A.select("format", [["", "Work it out"], ["geojson", "GeoJSON"], ["kml", "KML"], ["shapefile", "Shapefile"]], "");
+    var layer = A.select("layer", [["", "Largest polygon layer"]], "");
+    var layerField = A.field("Layer", layer);
+    layerField.hidden = true;
+    var toConfirm = h("input", { type: "checkbox", name: "toConfirm" });
     var selects = {};
     var mapRow = h("div", { class: "row" }, MAPPED.map(function (m) {
       selects[m[0]] = A.select(m[0], [["auto", "Detect"]], "auto");
       return A.field(m[1], selects[m[0]]);
     }));
+    var shapeNote = h("p", { class: "small", hidden: true });
     var out = h("div");
     var err = A.errorLine();
     var commitBtn = h("button", { type: "button", text: "Import", disabled: true });
     var checkBtn = h("button", { type: "button", class: "secondary", text: "Check the file" });
+    // A chosen shapefile: { dataBase64 } for a zip or lone .shp, or { files }
+    // for loose .shp, .dbf and .prj files chosen together.
+    var shape = null;
+
+    function clearShape() {
+      shape = null;
+      shapeNote.hidden = true;
+      text.disabled = false;
+      layer.value = "";
+      layerField.hidden = true;
+    }
 
     file.addEventListener("change", function () {
-      var f = file.files && file.files[0];
-      if (!f) return;
-      if (f.size > MAX_CHARS) return A.setError(err, "That file is over 3 MB. Split it or simplify it in QGIS first.");
-      var reader = new FileReader();
-      reader.onload = function () {
-        text.value = String(reader.result || "");
-        if (/\.kml$/i.test(f.name)) format.value = "kml";
-        else if (/\.(geo)?json$/i.test(f.name)) format.value = "geojson";
-        commitBtn.disabled = true;
+      var list = Array.prototype.slice.call(file.files || []);
+      if (!list.length) return;
+      A.setError(err, "");
+      commitBtn.disabled = true;
+      var isShape = list.some(function (f) { return /\.(zip|shp|dbf|prj|cpg)$/i.test(f.name); });
+      if (!isShape) {
+        clearShape();
+        var f = list[0];
+        if (f.size > MAX_CHARS) return A.setError(err, "That file is over 3 MB. Split it or simplify it in QGIS first.");
+        var reader = new FileReader();
+        reader.onload = function () {
+          text.value = String(reader.result || "");
+          if (/\.kml$/i.test(f.name)) format.value = "kml";
+          else if (/\.(geo)?json$/i.test(f.name)) format.value = "geojson";
+          run(false);
+        };
+        reader.readAsText(f);
+        return;
+      }
+      var total = list.reduce(function (s, f) { return s + f.size; }, 0);
+      if (total > MAX_SHAPE_BYTES) return A.setError(err, "That is over 2.2 MB, too big to send in one go. Zip only the layer you need, or simplify it in QGIS (Vector, Geometry tools, Simplify) first.");
+      if (list.length > 1 && !list.some(function (f) { return /\.shp$/i.test(f.name); }) && !list.some(function (f) { return /\.zip$/i.test(f.name); })) {
+        return A.setError(err, "Choose the .shp file too, with its .dbf and .prj, or a zip of them.");
+      }
+      Promise.all(list.map(function (f) {
+        return readBuffer(f).then(function (buf) { return { name: f.name, dataBase64: toBase64(buf) }; });
+      })).then(function (files) {
+        shape = files.length === 1 ? { dataBase64: files[0].dataBase64 } : { files: files };
+        format.value = "shapefile";
+        text.value = "";
+        text.disabled = true;
+        shapeNote.textContent = "Shapefile chosen: " + list.map(function (f) { return f.name; }).join(", ") + ".";
+        shapeNote.hidden = false;
         run(false);
-      };
-      reader.readAsText(f);
+      }).catch(function (e) { A.setError(err, e.message); });
     });
     text.addEventListener("input", function () { commitBtn.disabled = true; });
+    [format, layer, toConfirm].concat(MAPPED.map(function (m) { return selects[m[0]]; })).forEach(function (el) {
+      el.addEventListener("change", function () { commitBtn.disabled = true; });
+    });
 
     function body(commit) {
-      var b = { text: text.value, commit: commit };
-      if (format.value) b.format = format.value;
+      var b = { commit: commit };
+      if (shape && format.value === "shapefile") {
+        Object.keys(shape).forEach(function (k) { b[k] = shape[k]; });
+        b.format = "shapefile";
+        if (layer.value) b.layer = layer.value;
+      } else {
+        b.text = text.value;
+        if (format.value && format.value !== "shapefile") b.format = format.value;
+      }
+      if (toConfirm.checked) b.toConfirm = true;
       MAPPED.forEach(function (m) {
         var v = selects[m[0]].value;
         if (v === "none") b[m[0]] = "";
@@ -173,7 +254,7 @@
 
     // After a dry run, the attribute names in the file fill the field choices.
     function fillSelects(fields, mapping) {
-      var auto = { nameField: mapping.name, parcelIdField: mapping.parcelId, landUseField: mapping.landUse, compartmentField: mapping.compartment };
+      var auto = { nameField: mapping.name, parcelIdField: mapping.parcelId, landUseField: mapping.landUse, compartmentField: mapping.compartment, holdingField: mapping.holding };
       MAPPED.forEach(function (m) {
         var sel = selects[m[0]], cur = sel.value;
         sel.textContent = "";
@@ -185,14 +266,30 @@
       });
     }
 
+    // The layers of a zipped shapefile, when it has more than one.
+    function fillLayers(r) {
+      if (!r.layers || r.layers.length < 2) { layerField.hidden = true; return; }
+      var cur = layer.value || r.layer;
+      layer.textContent = "";
+      r.layers.forEach(function (l) {
+        var opt = h("option", { value: l.name, text: l.name + ", " + l.shapes + " " + (l.polygons ? "shapes" : l.type) });
+        if (l.name === cur) opt.selected = true;
+        layer.appendChild(opt);
+      });
+      layerField.hidden = false;
+    }
+
     function run(commit) {
       A.setError(err, "");
-      if (!text.value.trim()) return A.setError(err, "Paste or choose a file first.");
-      if (text.value.length > MAX_CHARS) return A.setError(err, "That is over 3 MB. Split it or simplify it in QGIS first.");
+      var isShape = shape && format.value === "shapefile";
+      if (!isShape && format.value === "shapefile") return A.setError(err, "Choose the zipped shapefile first.");
+      if (!isShape && !text.value.trim()) return A.setError(err, "Paste or choose a file first.");
+      if (!isShape && text.value.length > MAX_CHARS) return A.setError(err, "That is over 3 MB. Split it or simplify it in QGIS first.");
       checkBtn.disabled = commitBtn.disabled = true;
       out.textContent = commit ? "Importing…" : "Checking…";
       A.api("POST", "landimport", null, body(commit)).then(function (r) {
         fillSelects(r.fields || [], r.mapping || {});
+        fillLayers(r);
         out.textContent = "";
         A.append(out, result(r));
         checkBtn.disabled = false;
@@ -206,18 +303,22 @@
     }
     checkBtn.addEventListener("click", function () { run(false); });
     commitBtn.addEventListener("click", function () { run(true); });
+    format.addEventListener("change", function () { if (format.value !== "shapefile") clearShape(); });
 
     return h("section", { class: "panel", id: "land-import" },
       h("h2", { text: "Load boundaries" }),
       h("p", { class: "small", text: "Load many parcels at once from a GIS file. Parcels with an RPA parcel id already in the register have their boundary updated; the rest are added. Check the file first: nothing is saved until you press Import." }),
       h("ul", { class: "small" },
+        h("li", { text: "Shapefile: zip the layer's .shp, .dbf and .prj files together and choose the zip (or choose the three files at once). British National Grid is converted." }),
         h("li", { text: "QGIS: right-click the layer, Export, Save Features As, format GeoJSON. WGS 84 (EPSG:4326) is best; British National Grid (EPSG:27700) is converted." }),
         h("li", { text: "Rural Payments: download the land parcels for the SBI as GeoJSON. SHEET_ID and PARCEL_ID become the parcel id, AREA_HA the stated area." }),
-        h("li", { text: "Google Earth, PT Mapper or Avenza: export the shapes as KML (not KMZ). Each placemark becomes a parcel, named from its name." })),
-      A.field("File", file), h("br"),
+        h("li", { text: "Google Earth, PT Mapper or Avenza: export the shapes as KML (not KMZ). Each placemark becomes a parcel, named from its name." }),
+        h("li", { text: "A tenant, holding or legend attribute links each shape to its tenancy, by tenant or property name. Fields and Woodlands mark land in hand. The label is kept on the parcel either way." })),
+      A.field("File", file), shapeNote, h("br"),
       A.field("Or paste", text),
-      h("div", { class: "row" }, A.field("Format", format)),
+      h("div", { class: "row" }, A.field("Format", format), layerField),
       mapRow,
+      h("p", null, h("label", null, toConfirm, " Mark all to confirm")),
       h("p", null, checkBtn, " ", commitBtn),
       err, out);
   }
@@ -226,19 +327,35 @@
     var head = r.committed
       ? r.saved + " parcels saved (" + r.create + " new, " + r.update + " updated)."
       : r.features + " features found: " + r.create + " to add, " + r.update + " to update" + (r.skipped ? ", " + r.skipped + " skipped" : "") + ". " + ha(r.hectares) + " in all.";
+    var m = r.matched || {};
+    var labelled = (m.exact || 0) + (m.likely || 0) + (m.inHand || 0) + (m.none || 0);
+    var matchLine = labelled
+      ? "Holdings from " + r.mapping.holding + ": " + ((m.exact || 0) + (m.likely || 0)) + " parcels matched to a tenancy (" + (m.likely || 0) + " likely), " + (m.inHand || 0) + " in hand, " + (m.none || 0) + " not matched" + (m.noLabel ? ", " + m.noLabel + " with no label" : "") + ". Unmatched labels are kept on the parcel; link them by hand."
+      : "No holding attribute found, so no tenancies are linked. Choose one under Holding from if the file has it.";
+    var holdings = r.holdings || [];
     return h("div", null,
       h("p", { class: r.committed ? "info-box" : null, text: head }),
-      h("p", { class: "small muted", text: "Format " + r.format.toUpperCase() + ". Coordinates: " + r.projectionLabel + "." + (r.fields.length ? " Attributes: " + r.fields.join(", ") + "." : "") }),
+      h("p", { class: "small muted", text: "Format " + (r.format === "shapefile" ? "shapefile" + (r.layer ? ", layer " + r.layer : "") : r.format.toUpperCase()) + ". Coordinates: " + r.projectionLabel + "." + (r.fields.length ? " Attributes: " + r.fields.join(", ") + "." : "") }),
+      r.notes && r.notes.length ? h("ul", { class: "small" }, r.notes.map(function (n) { return h("li", { text: n }); })) : null,
+      h("p", { class: "small", text: matchLine + (r.toConfirm ? " " + r.toConfirm + " marked to confirm." : "") }),
       r.errors.length ? h("div", { class: "alert-box" }, h("ul", null, r.errors.slice(0, 30).map(function (e) { return h("li", { text: e.error }); })),
         r.errors.length > 30 ? h("p", { class: "small", text: "And " + (r.errors.length - 30) + " more." }) : null) : null,
-      r.committed ? h("p", null, h("a", { href: "#/map/landuse", text: "See them on the map" }), " or ", h("a", { href: "#/land", text: "refresh the land totals", onclick: function (e) { e.preventDefault(); landPage(); } }), ".") : null,
+      r.committed ? h("p", null, h("a", { href: "#/map/holdings", text: "See them on the map" }), " or ", h("a", { href: "#/land", text: "refresh the land totals", onclick: function (e) { e.preventDefault(); landPage(); } }), ".") : null,
+      !r.committed && holdings.length ? h("div", null,
+        h("h3", { text: "Holdings in the file" }),
+        table(["Label", "Parcels", "Hectares", "Match", "Tenancy"], holdings.map(function (x) {
+          return [x.holding, String(x.parcels), ha(x.hectares), matchPill(x.match),
+            x.tenancy ? link("tenancies", x.tenancy, x.tenant || x.tenancy) : (x.note || "-")];
+        }), [1, 2])) : null,
       !r.committed && r.preview.length ? h("div", null,
         h("h3", { text: "First " + r.preview.length + " parcels" }),
-        table(["", "Name", "Parcel id", "Use", "Compartment", "Measured", "Stated"], r.preview.map(function (p) {
+        table(["", "Name", "Parcel id", "Use", "Holding", "Match", "Measured", "Stated"], r.preview.map(function (p) {
           var off = p.hectaresStated && Math.abs(p.areaHa - p.hectaresStated) / p.hectaresStated > 0.05;
-          return [p.action === "update" ? "Update" : "Add", p.name, p.parcelId || "-", USE_LABELS[p.landUse] || "-", p.compartment || "-",
+          return [p.action === "update" ? "Update" : "Add", p.name, p.parcelId || "-", USE_LABELS[p.landUse] || "-",
+            p.holding ? [p.holding, p.tenant ? h("span", { class: "small muted", text: " (" + p.tenant + ")" }) : null] : "-",
+            matchPill(p.match),
             ha(p.areaHa), p.hectaresStated ? [ha(p.hectaresStated), off ? h("span", { class: "pill declined", text: "differs" }) : null] : "-"];
-        }), [5, 6])) : null);
+        }), [6, 7])) : null);
   }
 
   // ------------------------------------------------------------------------

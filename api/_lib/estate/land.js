@@ -10,12 +10,15 @@
 //   GET  landsummary  hectares by use, holding, grant, woodland compartment
 //                     and designation, with what needs doing
 //   GET  landfor      parcels linked to one tenancy, property or grant
-//   POST landimport   boundaries from QGIS or RPA GeoJSON, or KML from Google
-//                     Earth, PT Mapper or Avenza; dry run first, then commit
+//   POST landimport   boundaries from QGIS or RPA GeoJSON, KML from Google
+//                     Earth, PT Mapper or Avenza, or a zipped shapefile;
+//                     shapes are linked to tenancies by a holding label.
+//                     Dry run first, then commit
 //
 // Geometry is GeoJSON in [lng, lat] (WGS84) order, as every GIS tool writes
 // it. British National Grid coordinates are converted on the way in.
 
+const zlib = require("zlib");
 const core = require("./core");
 const { store } = require("../store");
 
@@ -420,6 +423,7 @@ const parcels = {
     { key: "property", label: "Property", type: "ref", ref: "properties", group: "Holding", help: "The farm or holding this land belongs to, if any." },
     { key: "tenancy", label: "Let under", type: "ref", ref: "tenancies", group: "Holding" },
     { key: "inHand", label: "In hand", type: "bool", group: "Holding", help: "Farmed or managed by the estate itself, not let." },
+    { key: "holding", label: "Label on the source plan", type: "text", group: "Holding", placeholder: "Kirkethook Farm", help: "The holding's name as the tenancy plan or GIS file gives it. Kept even when it is not linked to a tenancy." },
     { key: "grazing", label: "Grazing", type: "text", group: "Holding", placeholder: "Sheep, November to March" },
     { key: "grants", label: "Grant agreements", type: "list", group: "Holding", help: "Grant record ids (GR-...), one per line. Easier from the parcel page." },
     { key: "designation", label: "Designations", type: "list", group: "Holding", help: "One per line: SSSI, LNR, ancient woodland, PAWS, scheduled monument, flood zone, national park." },
@@ -730,6 +734,12 @@ async function mapParcels(ctx) {
       hectares: round2(ha(p)),
       tenancy: p.tenancy || null,
       tenant: t ? t.tenant : null,
+      // What the holdings layer labels and colours a parcel by: the tenant
+      // when linked, else the plan's own label, so an unlinked holding
+      // still shows as one coloured block.
+      holdingLabel: t ? t.tenant : p.holding || null,
+      holdingKey: p.tenancy ? `tenancy:${p.tenancy}` : p.holding ? `label:${holdingKeyOf(p.holding) || p.holding.toLowerCase()}` : p.inHand ? "in-hand" : null,
+      planLabel: p.holding || null,
       rent: t && Number.isInteger(t.rent) ? t.rent : null,
       tenancyLive: t ? isLiveTenancy(t, ctx.today) : null,
       holding: holding(p, tById, ctx.today),
@@ -743,7 +753,24 @@ async function mapParcels(ctx) {
       toConfirm: Boolean(p.toConfirm),
     });
   }
+  colourHoldings(out);
   return out.sort((a, b) => byNumber(a.name, b.name));
+}
+
+// The same sixteen colours as the map, given to holdings largest first
+// across the whole estate, so a holding keeps its colour from page to page
+// whether it is linked to a tenancy or only labelled.
+const HOLDING_PALETTE = ["#4C5F73", "#9A4A3E", "#6A4A65", "#B07A45", "#4F7A7A", "#8B4A63", "#4E6B51", "#6E5A48", "#B39A4E", "#4D5875", "#3F6A62", "#A0603F", "#5A4A3E", "#7F9460", "#5F7E99", "#7A5A85"];
+
+function colourHoldings(parcelsOut) {
+  const size = new Map();
+  for (const p of parcelsOut) {
+    if (!p.holdingKey || p.holdingKey === "in-hand") continue;
+    size.set(p.holdingKey, (size.get(p.holdingKey) || 0) + (p.hectares || 0));
+  }
+  const ranked = [...size].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const colour = new Map(ranked.map(([k], i) => [k, HOLDING_PALETTE[i % HOLDING_PALETTE.length]]));
+  for (const p of parcelsOut) p.holdingColour = colour.get(p.holdingKey) || null;
 }
 
 // --------------------------------------------------------------------------
@@ -778,6 +805,11 @@ const FIELD_GUESSES = {
   compartment: ["compartment", "cpt", "compt", "cmpt", "cptno", "compartmentno", "compartmentnumber", "subcompartment"],
   // Not plain "area": QGIS often fills that with square metres.
   hectaresStated: ["areaha", "hectares", "areahectares", "ha", "areahect"],
+  // The label of the holding on a tenancy plan (the legend's name).
+  holding: ["holding", "holdingname", "tenant", "tenantname", "nameoftenant", "tenancy", "occupier", "letto", "legend", "layer", "category"],
+  toConfirm: ["toconfirm", "confirm", "tobechecked", "check", "unconfirmed"],
+  // Not "description": KML fills it with HTML.
+  remarks: ["remarks", "notes", "note", "comments", "comment"],
 };
 
 const squash = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -927,22 +959,498 @@ const PROJECTIONS = {
   mercator: { label: "Web Mercator, converted to WGS84", project: (x, y) => mercatorToWgs84(x, y) },
 };
 
-async function landImport({ user, body, ctx }) {
-  const E = require("./index");
-  const reg = E.REGISTERS.parcels;
+// --------------------------------------------------------------------------
+// Shapefiles
+// --------------------------------------------------------------------------
+//
+// A shapefile is several files with one name: .shp (the shapes), .dbf (the
+// attribute table, one row per shape, in the same order), .prj (the
+// projection as WKT text) and sometimes .cpg (the text encoding of the .dbf).
+// They usually travel zipped. ESRI, "Shapefile technical description" (1998)
+// gives the .shp layout; the .dbf is dBase III. Both are read here with
+// Node's own zlib, so the import needs no packages.
+
+const ZIP_MAX_ENTRIES = 50;
+const ZIP_MAX_UNCOMPRESSED = 20 * 1024 * 1024;
+
+const SHAPE_TYPES = {
+  0: "no shapes", 1: "points", 3: "lines", 5: "polygons", 8: "multipoints",
+  11: "points (Z)", 13: "lines (Z)", 15: "polygons (Z)", 18: "multipoints (Z)",
+  21: "points (M)", 23: "lines (M)", 25: "polygons (M)", 28: "multipoints (M)", 31: "multipatch",
+};
+const POLYGON_TYPES = new Set([5, 15, 25]);
+
+function zipFail(why) {
+  core.fail(`The zip could not be read: ${why}`);
+}
+
+// The entries of a zip, from its central directory. Only names, sizes and
+// where each entry's data starts; nothing is unpacked here.
+function readZipEntries(buf) {
+  // The end of central directory record is in the last 64 KB (its comment
+  // can be up to 65535 bytes long), so search backwards for its signature.
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) zipFail("it is not a zip file, or it is cut short.");
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) zipFail("it is a ZIP64 archive. Zip the shapefile again with the ordinary Send to, Compressed folder.");
+  if (count > ZIP_MAX_ENTRIES) zipFail(`it holds ${count} files; the most is ${ZIP_MAX_ENTRIES}. Zip just the one layer's files.`);
+  if (cdOffset + cdSize > buf.length) zipFail("its table of contents is outside the file.");
+  const entries = [];
+  let total = 0;
+  let p = cdOffset;
+  for (let n = 0; n < count; n++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) zipFail("its table of contents is damaged.");
+    const flags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const compSize = buf.readUInt32LE(p + 20);
+    const size = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const offset = buf.readUInt32LE(p + 42);
+    if (p + 46 + nameLen > buf.length) zipFail("its table of contents is damaged.");
+    const name = buf.toString(flags & 0x800 ? "utf8" : "latin1", p + 46, p + 46 + nameLen);
+    p += 46 + nameLen + extraLen + commentLen;
+    if (flags & 0x1) zipFail(`${name} is encrypted. Zip it again without a password.`);
+    if (compSize === 0xffffffff || size === 0xffffffff || offset === 0xffffffff) zipFail("it is a ZIP64 archive. Zip the shapefile again with the ordinary Send to, Compressed folder.");
+    total += size;
+    if (total > ZIP_MAX_UNCOMPRESSED) zipFail("it unpacks to more than 20 MB. Zip just the one layer, or simplify it in QGIS first.");
+    // Folders, and the resource forks a Mac adds, carry nothing we read.
+    if (/\/$/.test(name) || /(^|\/)__MACOSX\//.test(name) || /(^|\/)\._/.test(name)) continue;
+    entries.push({ name, method, compSize, size, offset });
+  }
+  return entries;
+}
+
+// One entry's bytes. Names are only ever looked at, never written to disk, so
+// a name like ../../x can do no harm here.
+function zipEntryData(buf, e) {
+  if (e.offset + 30 > buf.length || buf.readUInt32LE(e.offset) !== 0x04034b50) zipFail(`the entry for ${e.name} is damaged.`);
+  const start = e.offset + 30 + buf.readUInt16LE(e.offset + 26) + buf.readUInt16LE(e.offset + 28);
+  if (start + e.compSize > buf.length) zipFail(`${e.name} is cut short.`);
+  const raw = buf.subarray(start, start + e.compSize);
+  let out;
+  if (e.method === 0) out = raw;
+  else if (e.method === 8) {
+    try {
+      // maxOutputLength stops an entry that lies about its size from
+      // unpacking into gigabytes.
+      out = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, e.size) });
+    } catch {
+      zipFail(`${e.name} could not be unpacked.`);
+    }
+  } else zipFail(`${e.name} uses a compression method (${e.method}) this import can't read. Zip it again with the ordinary Send to, Compressed folder.`);
+  if (out.length !== e.size) zipFail(`${e.name} is not the size the zip says.`);
+  return out;
+}
+
+// The shapefile layers among a list of file names: [{ name, files: { shp,
+// dbf, prj, cpg } }], each file by its name in the upload.
+function groupLayers(names) {
+  const layers = new Map();
+  for (const name of names) {
+    const m = name.match(/^(.*)\.(shp|dbf|prj|cpg)$/i);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    if (!layers.has(key)) layers.set(key, { name: m[1].split(/[\\/]/).pop(), files: {} });
+    layers.get(key).files[m[2].toLowerCase()] = name;
+  }
+  return [...layers.values()].filter((l) => l.files.shp);
+}
+
+// The shapes in a .shp, as GeoJSON-like geometries (null for a null shape)
+// in the file's own coordinates.
+function readShpHeader(buf, name) {
+  if (buf.length < 100 || buf.readInt32BE(0) !== 9994) core.fail(`${name} is not a shapefile (.shp).`);
+  return buf.readInt32LE(32);
+}
+
+function parseShp(buf, name) {
+  const type = readShpHeader(buf, name);
+  if (!POLYGON_TYPES.has(type)) {
+    core.fail(`${name} holds ${SHAPE_TYPES[type] || `shape type ${type}`}, not polygons. Only polygon layers can be loaded as parcels.`);
+  }
+  const shapes = [];
+  let p = 100;
+  while (p + 8 <= buf.length) {
+    const len = buf.readInt32BE(p + 4) * 2;
+    const c = p + 8;
+    if (len < 4 || c + len > buf.length) core.fail(`${name} is damaged near shape ${shapes.length + 1}.`);
+    const st = buf.readInt32LE(c);
+    if (st === 0) shapes.push(null);
+    else if (!POLYGON_TYPES.has(st)) shapes.push({ bad: SHAPE_TYPES[st] || `shape type ${st}` });
+    else {
+      if (len < 44) core.fail(`${name} is damaged at shape ${shapes.length + 1}.`);
+      const numParts = buf.readInt32LE(c + 36);
+      const numPoints = buf.readInt32LE(c + 40);
+      const ptsAt = c + 44 + 4 * numParts;
+      if (numParts < 1 || numPoints < 1 || numPoints > MAX_POSITIONS || ptsAt + 16 * numPoints > c + len) core.fail(`${name} is damaged at shape ${shapes.length + 1}.`);
+      const starts = [];
+      for (let i = 0; i < numParts; i++) starts.push(buf.readInt32LE(c + 44 + 4 * i));
+      const rings = starts.map((s, i) => {
+        const end = i + 1 < numParts ? starts[i + 1] : numPoints;
+        const ring = [];
+        for (let k = Math.max(0, s); k < end && k < numPoints; k++) ring.push([buf.readDoubleLE(ptsAt + 16 * k), buf.readDoubleLE(ptsAt + 16 * k + 8)]);
+        return ring;
+      });
+      shapes.push(ringsToGeometry(rings));
+    }
+    p = c + len;
+  }
+  return shapes;
+}
+
+// Twice the signed area of a ring (shoelace): negative when clockwise with
+// y pointing north, as a shapefile writes its outer rings.
+function signedArea2(ring) {
+  let s = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x0, y0] = ring[i];
+    const [x1, y1] = ring[(i + 1) % ring.length];
+    s += x0 * y1 - x1 * y0;
+  }
+  return s;
+}
+
+function pointInRing(pt, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (yi > pt[1] !== yj > pt[1] && pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+// A shapefile polygon is a flat list of rings: clockwise outers and
+// anticlockwise holes. Each hole goes to the smallest outer ring that holds
+// it; a hole inside no outer ring (a file written the wrong way round) is
+// kept as an outer ring rather than lost.
+function ringsToGeometry(rings) {
+  const outers = [];
+  const holes = [];
+  for (const ring of rings) {
+    if (ring.length < 3) continue;
+    const a = signedArea2(ring);
+    if (a === 0) continue;
+    (a < 0 ? outers : holes).push({ ring, area: Math.abs(a), holes: [] });
+  }
+  if (!outers.length) {
+    // Every ring anticlockwise: read them all as outers.
+    outers.push(...holes.splice(0));
+  }
+  for (const h of holes) {
+    const home = outers.filter((o) => pointInRing(h.ring[0], o.ring)).sort((a, b) => a.area - b.area)[0];
+    if (home) home.holes.push(h.ring);
+    else outers.push(h);
+  }
+  if (!outers.length) return null;
+  const polys = outers.map((o) => [o.ring, ...o.holes]);
+  return polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
+}
+
+// The attribute table: dBase III, as every shapefile writer produces.
+function parseDbf(buf, name, encoding) {
+  if (buf.length < 33) core.fail(`${name} is not an attribute table (.dbf).`);
+  const count = buf.readUInt32LE(4);
+  const headerLen = buf.readUInt16LE(8);
+  const recordLen = buf.readUInt16LE(10);
+  if (headerLen > buf.length || recordLen < 1) core.fail(`${name} is damaged.`);
+  const fields = [];
+  let at = 1;
+  for (let p = 32; p + 32 <= headerLen && buf[p] !== 0x0d; p += 32) {
+    let fname = buf.toString("latin1", p, p + 11).replace(/\0[\s\S]*$/, "").trim() || `FIELD${fields.length + 1}`;
+    while (fields.some((f) => f.name === fname)) fname += "_";
+    const len = buf[p + 16];
+    fields.push({ name: fname, type: String.fromCharCode(buf[p + 11]), at, len });
+    at += len;
+  }
+  const rows = [];
+  for (let r = 0; r < count; r++) {
+    const s = headerLen + r * recordLen;
+    if (s + recordLen > buf.length) break;
+    const props = {};
+    for (const f of fields) {
+      let v = buf.toString(encoding, s + f.at, s + f.at + f.len).replace(/\0+/g, "").trim();
+      if (f.type === "L") v = /^[TtYy]$/.test(v) ? "true" : /^[FfNn]$/.test(v) ? "false" : "";
+      props[f.name] = v;
+    }
+    rows.push({ deleted: buf[s] === 0x2a, props });
+  }
+  return { fields: fields.map((f) => f.name), rows };
+}
+
+// The projection from the .prj text, or null to work it out from the numbers.
+function projectionFromPrj(text) {
+  const t = String(text || "");
+  if (!t.trim()) return null;
+  if (/^\s*PROJCS/i.test(t)) {
+    if (/British_National_Grid|OSGB[ _]?1936|OSGB36|27700/i.test(t)) return "bng";
+    if (/Mercator_Auxiliary_Sphere|Pseudo[ _-]?Mercator|Web[ _]?Mercator|Popular_Visualisation|3857|900913/i.test(t)) return "mercator";
+    return null;
+  }
+  if (/^\s*GEOGCS/i.test(t) && /WGS[ _]?(19)?84|ETRS[ _]?(19)?89/i.test(t)) return "wgs84";
+  return null;
+}
+
+// Decodes the upload. A zip is the usual case; a lone .shp (no attributes)
+// and a set of loose files ({ name, dataBase64 }) are taken too.
+function decodeBase64(s, what) {
+  const clean = String(s || "").replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+  if (!clean) core.fail(`${what} is empty.`);
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) core.fail(`${what} did not arrive as base64. Choose the file again.`);
+  return Buffer.from(clean, "base64");
+}
+
+function shapefileFiles(body) {
+  if (Array.isArray(body.files) && body.files.length) {
+    if (body.files.length > ZIP_MAX_ENTRIES) core.fail(`That is ${body.files.length} files; the most is ${ZIP_MAX_ENTRIES}.`);
+    // A zip among loose files is unpacked as if it were the upload.
+    const zip = body.files.find((f) => /\.zip$/i.test(String(f && f.name)));
+    if (zip) return shapefileFiles({ dataBase64: zip.dataBase64 });
+    const map = new Map();
+    let total = 0;
+    for (const f of body.files) {
+      const data = decodeBase64(f && f.dataBase64, String((f && f.name) || "A file"));
+      total += data.length;
+      if (total > ZIP_MAX_UNCOMPRESSED) core.fail("The files come to more than 20 MB. Simplify the layer in QGIS first.");
+      map.set(String(f.name).split(/[\\/]/).pop(), () => data);
+    }
+    return map;
+  }
+  const buf = decodeBase64(body.dataBase64, "The file");
+  if (buf.length >= 4 && buf.readUInt32LE(0) === 0x04034b50) {
+    const map = new Map();
+    for (const e of readZipEntries(buf)) map.set(e.name, () => zipEntryData(buf, e));
+    return map;
+  }
+  if (buf.length >= 4 && buf.readInt32BE(0) === 9994) return new Map([["upload.shp", () => buf]]);
+  if (buf.length >= 4 && buf.readUInt32LE(0) === 0x06054b50) core.fail("The zip is empty.");
+  return core.fail("That is not a zipped shapefile. Zip the .shp, .dbf and .prj files of one layer together and load the zip.");
+}
+
+function readShapefile(body) {
+  const files = shapefileFiles(body);
+  const read = (name) => files.get(name)();
+  const layers = groupLayers([...files.keys()]);
+  if (!layers.length) {
+    const names = [...files.keys()].map((n) => n.split(/[\\/]/).pop());
+    core.fail(`No .shp file was found${names.length ? ` (the zip holds ${names.slice(0, 8).join(", ")}${names.length > 8 ? " and more" : ""})` : ""}. Zip the .shp, .dbf and .prj files of the layer together.`);
+  }
+  // Each layer's shape type and number of shapes, so the right one is taken
+  // and the rest are listed.
+  for (const l of layers) {
+    const shp = read(l.files.shp);
+    try {
+      l.type = readShpHeader(shp, `${l.name}.shp`);
+    } catch (err) {
+      l.type = -1;
+      l.problem = err.message;
+    }
+    l.shapes = 0;
+    for (let p = 100; p + 8 <= shp.length; p += 8 + shp.readInt32BE(p + 4) * 2) {
+      if (shp.readInt32BE(p + 4) < 0) break;
+      l.shapes++;
+    }
+    l.polygons = POLYGON_TYPES.has(l.type);
+  }
+  let chosen;
+  if (!core.isBlank(body.layer)) {
+    const want = String(body.layer).replace(/\.shp$/i, "").toLowerCase();
+    chosen = layers.find((l) => l.name.toLowerCase() === want);
+    if (!chosen) core.fail(`There is no layer "${body.layer}" in the zip. It has: ${layers.map((l) => l.name).join(", ")}.`);
+  } else {
+    chosen = layers.filter((l) => l.polygons).sort((a, b) => b.shapes - a.shapes)[0] || layers[0];
+  }
+  if (chosen.problem) core.fail(chosen.problem);
+
+  const shapes = parseShp(read(chosen.files.shp), `${chosen.name}.shp`);
+  const cpg = chosen.files.cpg ? read(chosen.files.cpg).toString("latin1") : "";
+  const encoding = /utf-?8|65001/i.test(cpg) ? "utf8" : "latin1";
+  const table = chosen.files.dbf ? parseDbf(read(chosen.files.dbf), `${chosen.name}.dbf`, encoding) : { fields: [], rows: [] };
+  const prj = chosen.files.prj ? read(chosen.files.prj).toString("latin1") : "";
+
+  const features = shapes.map((g, i) => {
+    const row = table.rows[i] || { deleted: false, props: {} };
+    const f = { properties: row.props, geometry: g && !g.bad ? g : null };
+    if (row.deleted) f.skip = "is marked deleted in the attribute table";
+    else if (!g) f.skip = "has a null shape (no boundary drawn)";
+    else if (g.bad) f.skip = `is ${g.bad}, not a polygon`;
+    return f;
+  });
+  const notes = [];
+  if (!chosen.files.dbf) notes.push("There is no .dbf, so the shapes have no attributes.");
+  if (table.rows.length && table.rows.length !== shapes.length) notes.push(`The attribute table has ${table.rows.length} rows for ${shapes.length} shapes. They are paired in order; check the result.`);
+  if (!chosen.files.prj) notes.push("There is no .prj, so the projection was worked out from the coordinates.");
+  return {
+    format: "shapefile",
+    features,
+    crs: projectionFromPrj(prj),
+    prj: prj.slice(0, 200) || null,
+    encoding,
+    layer: chosen.name,
+    layers: layers.map((l) => ({ name: l.name, shapes: l.shapes, type: SHAPE_TYPES[l.type] || "unreadable", polygons: l.polygons, chosen: l === chosen })),
+    notes,
+  };
+}
+
+// --------------------------------------------------------------------------
+// Holdings: linking imported shapes to tenancies
+// --------------------------------------------------------------------------
+//
+// A tenancy plan colours each holding and its legend names the tenant or the
+// farm ("Kirkethook Farm", "Mossland-Carter", "Fields"). The label is matched
+// to a live tenancy by its tenant or its property's name; labels that mean
+// the estate's own land mark the parcel in hand. The label is always kept on
+// the parcel, so one that did not match is not lost.
+
+const IN_HAND_WORDS = new Set(["fields", "field", "woodlands", "woodland", "woods", "wood", "in hand", "inhand", "estate", "estate in hand", "in hand land", "estate land"]);
+const NOISE_WORDS = new Set(["the", "and", "farm", "farms", "ltd", "limited", "llp", "plc", "co", "company", "partners", "partnership", "mr", "mrs", "ms", "miss", "dr", "messrs", "of", "at", "land"]);
+
+function holdingWords(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[&+]/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((w) => w && !NOISE_WORDS.has(w));
+}
+
+const holdingKeyOf = (s) => holdingWords(s).join(" ");
+
+function meansInHand(s) {
+  return IN_HAND_WORDS.has(String(s || "").toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim());
+}
+
+// Surnames in a tenant's name: the last word of each person ("Adam Crowe &
+// Helen Rawlinson" gives crowe and rawlinson).
+function surnames(tenant) {
+  return String(tenant || "")
+    .toLowerCase()
+    .split(/\s*(?:&|\+|,|\band\b)\s*/)
+    .map((part) => holdingWords(part).filter((w) => w.length > 2 && !/^\d+$/.test(w)).pop())
+    .filter(Boolean);
+}
+
+// The word just before a surname in a tenant's name, if it is written as
+// "First Surname" ("Harvey Cook" gives harvey; "B Crowe" gives b).
+function givenNameBefore(tenant, surname) {
+  for (const part of String(tenant || "").toLowerCase().split(/\s*(?:&|\+|,|\band\b)\s*/)) {
+    const ws = holdingWords(part);
+    const i = ws.lastIndexOf(surname);
+    if (i > 0 && i === ws.length - 1) return ws[i - 1];
+  }
+  return null;
+}
+
+// Live tenancies with what a plan label might call them.
+function tenancyMatcher(tenancies, properties, today) {
+  const pById = new Map(properties.map((p) => [p.id, p]));
+  const live = tenancies.filter((t) => isLiveTenancy(t, today)).map((t) => {
+    const prop = pById.get(t.property);
+    return {
+      t,
+      propertyName: prop ? prop.name : null,
+      names: [holdingKeyOf(t.tenant), prop ? holdingKeyOf(prop.name) : ""].filter(Boolean),
+      words: [holdingWords(t.tenant), prop ? holdingWords(prop.name) : []].filter((w) => w.length),
+      surnames: surnames(t.tenant),
+    };
+  });
+  const surnameCount = new Map();
+  for (const c of live) for (const s of new Set(c.surnames)) surnameCount.set(s, (surnameCount.get(s) || 0) + 1);
+
+  const one = (hits) => {
+    const ids = [...new Set(hits.map((c) => c.t.id))];
+    return ids.length === 1 ? hits[0] : ids.length > 1 ? "several" : null;
+  };
+  const found = (c, quality) => ({ quality, tenancy: c.t.id, tenant: c.t.tenant, propertyName: c.propertyName });
+
+  return function match(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return { quality: "none", tenancy: null, tenant: null };
+    if (meansInHand(raw)) return { quality: "in-hand", tenancy: null, tenant: null };
+    const key = holdingKeyOf(raw);
+    const words = new Set(holdingWords(raw));
+    // A tenancy id written into the file is as exact as it gets.
+    const byId = live.find((c) => c.t.id.toLowerCase() === raw.toLowerCase());
+    if (byId) return found(byId, "exact");
+    if (!key) return { quality: "none", tenancy: null, tenant: null };
+    // Exact: the whole label is the tenant or the property, give or take
+    // "Farm", "Ltd", "the" and "&".
+    const exact = one(live.filter((c) => c.names.includes(key)));
+    if (exact && exact !== "several") return found(exact, "exact");
+    // Likely: every word of the tenant or the property is in the label, or
+    // every word of the label is in one of them.
+    const within = one(live.filter((c) => c.words.some((ws) => ws.every((w) => words.has(w)) || [...words].every((w) => ws.includes(w)))));
+    if (within && within !== "several") return found(within, "likely");
+    // Likely: the label carries a surname that only one live tenant has.
+    // A different first name in front of it rules it out: "John Cook" is not
+    // Harvey Cook just because Harvey is the only Cook with a tenancy.
+    // Only a word joined by a space counts: "Mossfield-Carter" names a
+    // place and a tenant, "John Carter" names a person.
+    const lower = raw.toLowerCase();
+    const before = (s) => {
+      const hit = new RegExp(`([a-z]+)[ \\t]+${s}\\b`).exec(lower);
+      return hit && !NOISE_WORDS.has(hit[1]) ? hit[1] : null;
+    };
+    const clash = (c, s) => {
+      const theirs = givenNameBefore(c.t.tenant, s);
+      const ours = before(s);
+      return Boolean(theirs && ours && theirs.length > 1 && ours !== theirs);
+    };
+    const bySurname = one(live.filter((c) => c.surnames.some((s) => words.has(s) && surnameCount.get(s) === 1 && !clash(c, s))));
+    if (bySurname && bySurname !== "several") return found(bySurname, "likely");
+    const several = [exact, within, bySurname].includes("several");
+    return { quality: "none", tenancy: null, tenant: null, note: several ? "Fits more than one tenancy. Link it by hand." : undefined };
+  };
+}
+
+const truthy = (v) => /^(true|yes|y|1|t|x)$/i.test(String(v || "").trim());
+
+// A label that names the outline of the whole estate is not a parcel.
+const isBoundaryLabel = (s) => /\bboundary\b/i.test(String(s || ""));
+
+// --------------------------------------------------------------------------
+// The import itself
+// --------------------------------------------------------------------------
+
+// Reads the request into features, whichever format it is in.
+function readImportSource(body) {
+  const isShape = body.format === "shapefile" || (!body.format && (!core.isBlank(body.dataBase64) || (Array.isArray(body.files) && body.files.length)));
+  if (isShape) {
+    const size = String(body.dataBase64 || "").length + (Array.isArray(body.files) ? body.files.reduce((s, f) => s + String((f && f.dataBase64) || "").length, 0) : 0);
+    if (!size) core.fail("Choose a zipped shapefile first.");
+    if (size > IMPORT_MAX_CHARS) core.fail("The shapefile is over 3 MB once prepared for upload (about 2.2 MB as a zip). Zip only the layer you need, or simplify it in QGIS (Vector, Geometry tools, Simplify) first.");
+    return readShapefile(body);
+  }
   const text = String(body.text || "");
-  if (!text.trim()) core.fail("Paste or upload a GeoJSON or KML file first.");
+  if (!text.trim()) core.fail("Paste or upload a GeoJSON or KML file, or choose a zipped shapefile, first.");
   if (text.length > IMPORT_MAX_CHARS) core.fail("The file is over 3 MB. Split it, or simplify the boundaries in QGIS first.");
   const format = body.format === "kml" || (body.format !== "geojson" && /^\s*(<\?xml|<kml)/i.test(text)) ? "kml" : "geojson";
+  if (format === "kml") return { format, features: parseKml(text), crs: null };
+  return { format, ...parseGeoJsonFeatures(text) };
+}
 
-  let features, crs = null;
-  if (format === "kml") features = parseKml(text);
-  else ({ features, crs } = parseGeoJsonFeatures(text));
-  if (!features.length) core.fail(format === "kml" ? "No placemarks were found in the KML." : "No features were found in the file.");
+async function landImport({ user, body, ctx }) {
+  const src = readImportSource(body || {});
+  return importFeatures(src, { user, body: body || {}, ctx });
+}
+
+// The shared row pipeline: KML, GeoJSON and shapefiles all end up here.
+async function importFeatures(src, { user, body, ctx }) {
+  const E = require("./index");
+  const reg = E.REGISTERS.parcels;
+  const { format, features } = src;
+  if (!features.length) core.fail(format === "kml" ? "No placemarks were found in the KML." : format === "shapefile" ? "The shapefile has no shapes." : "No features were found in the file.");
   if (features.length > IMPORT_MAX_FEATURES) core.fail(`The file has ${features.length} features; the most at once is ${IMPORT_MAX_FEATURES}. Split it.`);
 
-  const projection = crs || detectProjection(features);
-  if (projection === "unknown") core.fail("The coordinates are in a projection this import can't read. Export as WGS 84 (EPSG:4326) or British National Grid (EPSG:27700).");
+  const projection = src.crs || detectProjection(features);
+  if (projection === "unknown") core.fail(`The coordinates are in a projection this import can't read${src.prj ? ` (${src.prj.match(/^\s*\w+\["([^"]*)"/) ? src.prj.match(/^\s*\w+\["([^"]*)"/)[1] : "see the .prj"})` : ""}. Export as WGS 84 (EPSG:4326) or British National Grid (EPSG:27700).`);
   const proj = PROJECTIONS[projection];
 
   // The attribute names in the file, and which one fills each parcel field.
@@ -954,15 +1462,28 @@ async function landImport({ user, body, ctx }) {
     landUse: findKey(keys, body.landUseField) || guessKey(keys, "landUse"),
     compartment: findKey(keys, body.compartmentField) || guessKey(keys, "compartment"),
     hectaresStated: guessKey(keys, "hectaresStated"),
+    holding: findKey(keys, body.holdingField) || guessKey(keys, "holding"),
+    toConfirm: guessKey(keys, "toConfirm"),
+    remarks: guessKey(keys, "remarks"),
   };
-  for (const [k, field] of [["nameField", "name"], ["parcelIdField", "parcelId"], ["landUseField", "landUse"], ["compartmentField", "compartment"]]) {
+  // The same attribute is not both the name and the holding unless chosen so.
+  if (mapping.holding && mapping.holding === mapping.name && !body.holdingField && !body.nameField) mapping.name = null;
+  for (const [k, field] of [["nameField", "name"], ["parcelIdField", "parcelId"], ["landUseField", "landUse"], ["compartmentField", "compartment"], ["holdingField", "holding"]]) {
     if (body[k] && !findKey(keys, body[k])) core.fail(`There is no "${body[k]}" attribute in the file. It has: ${keys.join(", ") || "none"}.`);
     if (body[k] === "") mapping[field] = null;
   }
 
-  const existing = (await loadSafe(ctx, "parcels")).filter((p) => !p.archived);
+  const [existingAll, tenancies, properties] = await Promise.all([loadSafe(ctx, "parcels"), loadSafe(ctx, "tenancies"), loadSafe(ctx, "properties")]);
+  const existing = existingAll.filter((p) => !p.archived);
   const byParcelId = new Map(existing.filter((p) => p.parcelId).map((p) => [normalParcelId(p.parcelId), p]));
+  const match = tenancyMatcher(tenancies, properties, ctx.today);
+  const matchCache = new Map();
+  const matchHolding = (text) => {
+    if (!matchCache.has(text)) matchCache.set(text, match(text));
+    return matchCache.get(text);
+  };
   const seen = new Set();
+  const perHolding = new Map();
 
   const rows = [];
   const errors = [];
@@ -970,40 +1491,38 @@ async function landImport({ user, body, ctx }) {
   features.forEach((f, i) => {
     const props = f.properties || {};
     const get = (k) => (k && props[k] !== null && props[k] !== undefined ? String(props[k]).trim() : "");
-    let parcelId = mapping.parcelId ? formatParcelId(get(mapping.sheet), get(mapping.parcelId)) : "";
-    const name = get(mapping.name) || parcelId || `Parcel ${i + 1}`;
+    const parcelId = mapping.parcelId ? formatParcelId(get(mapping.sheet), get(mapping.parcelId)) : "";
+    const holdingText = get(mapping.holding);
+    // With no name in the file, a holding label numbered within the file
+    // reads better than "Parcel 12".
+    const n = holdingText ? (perHolding.get(holdingText) || 0) + 1 : 0;
+    if (holdingText) perHolding.set(holdingText, n);
+    const name = get(mapping.name) || parcelId || (holdingText ? `${holdingText} ${n}` : `Parcel ${i + 1}`);
     const where = `Feature ${i + 1} (${name})`;
-    if (!f.geometry) {
+    const skip = (error) => {
       skipped++;
-      errors.push({ feature: i + 1, name, error: `${where} has no polygon (points and lines are skipped).` });
-      return;
-    }
-    if (f.geometry.type !== "Polygon" && f.geometry.type !== "MultiPolygon") {
-      skipped++;
-      errors.push({ feature: i + 1, name, error: `${where} is a ${f.geometry.type}, not a polygon. Skipped.` });
-      return;
-    }
+      errors.push({ feature: i + 1, name, error });
+    };
+    if (f.skip) return skip(`${where} ${f.skip}. Skipped.`);
+    if (!f.geometry) return skip(`${where} has no polygon (points and lines are skipped).`);
+    if (f.geometry.type !== "Polygon" && f.geometry.type !== "MultiPolygon") return skip(`${where} is a ${f.geometry.type}, not a polygon. Skipped.`);
+    if (isBoundaryLabel(holdingText) && !body.keepBoundary) return skip(`${where} is labelled "${holdingText}", the outline of the estate rather than a parcel. Skipped.`);
     let geo;
     try {
       geo = normaliseGeometry(f.geometry, { project: proj.project });
     } catch (err) {
-      skipped++;
-      errors.push({ feature: i + 1, name, error: `${where}: ${err.message}` });
-      return;
+      return skip(`${where}: ${err.message}`);
     }
     const key = normalParcelId(parcelId);
-    if (key && seen.has(key)) {
-      skipped++;
-      errors.push({ feature: i + 1, name, error: `${where}: parcel ${parcelId} appears twice in the file. Only the first is loaded.` });
-      return;
-    }
+    if (key && seen.has(key)) return skip(`${where}: parcel ${parcelId} appears twice in the file. Only the first is loaded.`);
     if (key) seen.add(key);
     const stated = Number(get(mapping.hectaresStated));
-    const match = key ? byParcelId.get(key) : null;
+    const existingRec = key ? byParcelId.get(key) : null;
+    const m = holdingText ? matchHolding(holdingText) : { quality: "none", tenancy: null, tenant: null };
     rows.push({
       feature: i + 1,
-      action: match ? "update" : "create",
-      existing: match ? match.id : null,
+      action: existingRec ? "update" : "create",
+      existing: existingRec ? existingRec.id : null,
       name,
       explicitName: Boolean(get(mapping.name)),
       parcelId: parcelId || null,
@@ -1011,9 +1530,28 @@ async function landImport({ user, body, ctx }) {
       compartment: get(mapping.compartment) || null,
       hectaresStated: Number.isFinite(stated) && stated > 0 && mapping.hectaresStated ? stated : null,
       areaHa: hectares(geo),
+      holding: holdingText || null,
+      tenancy: m.tenancy,
+      tenant: m.tenant,
+      match: holdingText ? m.quality : null,
+      inHand: m.quality === "in-hand",
+      toConfirm: body.toConfirm === true || truthy(get(mapping.toConfirm)),
+      remarks: get(mapping.remarks) || null,
       geometry: geo,
     });
   });
+
+  // One line per holding label, for checking the matches at a glance.
+  const holdings = new Map();
+  for (const r of rows) {
+    if (!r.holding) continue;
+    const cur = holdings.get(r.holding) || { holding: r.holding, parcels: 0, hectares: 0, match: r.match, tenancy: r.tenancy, tenant: r.tenant, note: matchHolding(r.holding).note || null };
+    cur.parcels++;
+    cur.hectares = round2(cur.hectares + r.areaHa);
+    holdings.set(r.holding, cur);
+  }
+  const holdingList = [...holdings.values()].sort((a, b) => b.hectares - a.hectares);
+  const count = (q) => rows.filter((r) => r.match === q).length;
 
   const result = {
     format,
@@ -1026,10 +1564,14 @@ async function landImport({ user, body, ctx }) {
     update: rows.filter((r) => r.action === "update").length,
     skipped,
     hectares: round2(rows.reduce((s, r) => s + r.areaHa, 0)),
+    matched: { exact: count("exact"), likely: count("likely"), inHand: count("in-hand"), none: count("none"), noLabel: rows.filter((r) => !r.holding).length },
+    holdings: holdingList,
+    toConfirm: rows.filter((r) => r.toConfirm).length,
     errors: errors.slice(0, 100),
     preview: rows.slice(0, PREVIEW_ROWS).map(({ geometry, explicitName, ...r }) => r),
     committed: false,
   };
+  if (format === "shapefile") Object.assign(result, { layer: src.layer, layers: src.layers, encoding: src.encoding, notes: src.notes });
   if (body.commit !== true) return result;
 
   let saved = 0;
@@ -1039,6 +1581,12 @@ async function landImport({ user, body, ctx }) {
     if (r.landUse) input.landUse = r.landUse;
     if (r.compartment) input.compartment = r.compartment;
     if (r.hectaresStated !== null) input.hectaresStated = r.hectaresStated;
+    if (r.holding) input.holding = r.holding;
+    // A match from the file sets the link; no match leaves what is there.
+    if (r.tenancy) Object.assign(input, { tenancy: r.tenancy, inHand: false });
+    else if (r.inHand) Object.assign(input, { tenancy: "", inHand: true });
+    if (r.toConfirm) input.toConfirm = true;
+    if (r.remarks) input.remarks = r.remarks;
     try {
       let rec;
       if (r.existing) {
@@ -1103,6 +1651,13 @@ module.exports = {
   normaliseGeometry,
   parseGeometry,
   parseKml,
+  parseShp,
+  parseDbf,
+  readZipEntries,
+  readShapefile,
+  ringsToGeometry,
+  projectionFromPrj,
+  tenancyMatcher,
   formatParcelId,
   landUseFrom,
   detectProjection,

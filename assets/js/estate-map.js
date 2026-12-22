@@ -4,9 +4,17 @@
 // library. The page's security policy allows images from tile.openstreetmap.org
 // and styles set on elements from script, which is all this needs.
 //
-// Layers, from the bottom: tiles (img), land parcels (one SVG), property
-// boundaries (one SVG), pins (div per property), the drawing layer (one SVG:
-// a parcel being drawn or reshaped), then the controls and the attribution.
+// Layers, from the bottom: tiles (img), plan overlays (one img per plan,
+// see below), land parcels (one SVG), property boundaries (one SVG), pins
+// (div per property), the drawing layer (one SVG: a parcel being drawn or
+// reshaped, or a plan's pins while aligning it), then the controls and the
+// attribution.
+//
+// Plan overlays come from the plans module (api/_lib/estate/plans.js). The
+// image is fetched from the documents route as a Blob and shown through an
+// object URL, placed with a CSS transform fitted on every redraw from the
+// plan's pins (image pixels to where each pin is on screen). The overlay
+// never takes the pointer, so parcels can be clicked and traced over it.
 //
 // Land parcels come from the land module (api/_lib/estate/land.js) in the
 // same mapdata call. They are coloured by one of four land layers (land use,
@@ -109,9 +117,321 @@
     return b;
   }
 
+
+  // ------------------------------------------------------------------------
+  // Plan overlays: fitting a plan image to the map
+  // ------------------------------------------------------------------------
+  //
+  // The same functions as api/_lib/estate/plans.js (the tests check they
+  // agree). A transform is a 3 by 3 matrix, a flat array of nine numbers row
+  // by row, taking image pixels to somewhere else: screen pixels to draw the
+  // image, or metres on the ground to measure how well the pins agree.
+
+  var METRES_PER_DEGREE_LAT = 111320;
+
+  function mul3(a, b) {
+    var out = [];
+    for (var r = 0; r < 3; r++) {
+      for (var c = 0; c < 3; c++) out.push(a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]);
+    }
+    return out;
+  }
+
+  function invert3(m) {
+    var A = m[4] * m[8] - m[5] * m[7];
+    var B = m[5] * m[6] - m[3] * m[8];
+    var C = m[3] * m[7] - m[4] * m[6];
+    var det = m[0] * A + m[1] * B + m[2] * C;
+    if (!det || !isFinite(det)) return null;
+    return [
+      A / det, (m[2] * m[7] - m[1] * m[8]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
+      B / det, (m[0] * m[8] - m[2] * m[6]) / det, (m[2] * m[3] - m[0] * m[5]) / det,
+      C / det, (m[1] * m[6] - m[0] * m[7]) / det, (m[0] * m[4] - m[1] * m[3]) / det,
+    ];
+  }
+
+  // A point through a transform: x' = (a x + b y + c) / (g x + h y + i).
+  function applyH(H, x, y) {
+    var w = H[6] * x + H[7] * y + H[8];
+    return { x: (H[0] * x + H[1] * y + H[2]) / w, y: (H[3] * x + H[4] * y + H[5]) / w };
+  }
+
+  // Hartley's normalisation: move the points' centre to the origin and scale
+  // them so their mean distance from it is root 2. Without it the equations
+  // mix pixel counts in the thousands with ones and lose precision.
+  function normaliser(pts) {
+    var n = pts.length, mx = 0, my = 0, d = 0;
+    pts.forEach(function (p) { mx += p[0] / n; my += p[1] / n; });
+    pts.forEach(function (p) { d += Math.hypot(p[0] - mx, p[1] - my) / n; });
+    var s = d > 0 ? Math.SQRT2 / d : 1;
+    return [s, 0, -s * mx, 0, s, -s * my, 0, 0, 1];
+  }
+
+  // Gaussian elimination with partial pivoting. Null when (nearly) singular.
+  function solveLinear(M, b) {
+    var n = b.length;
+    var a = M.map(function (row, i) { return row.slice().concat([b[i]]); });
+    for (var col = 0; col < n; col++) {
+      var piv = col;
+      for (var r = col + 1; r < n; r++) if (Math.abs(a[r][col]) > Math.abs(a[piv][col])) piv = r;
+      if (Math.abs(a[piv][col]) < 1e-12) return null;
+      var tmp = a[col]; a[col] = a[piv]; a[piv] = tmp;
+      for (var r2 = col + 1; r2 < n; r2++) {
+        var f = a[r2][col] / a[col][col];
+        for (var k = col; k <= n; k++) a[r2][k] -= f * a[col][k];
+      }
+    }
+    var x = new Array(n);
+    for (var i = n - 1; i >= 0; i--) {
+      var s = a[i][n];
+      for (var j = i + 1; j < n; j++) s -= a[i][j] * x[j];
+      x[i] = s / a[i][i];
+    }
+    return x;
+  }
+
+  // Eigenvalues and eigenvectors of a symmetric matrix by cyclic Jacobi
+  // rotations (Numerical Recipes, section 11.1). Vectors are the columns of v.
+  function jacobiEigen(S) {
+    var n = S.length;
+    var a = S.map(function (row) { return row.slice(); });
+    var v = [];
+    for (var i = 0; i < n; i++) { v.push([]); for (var j = 0; j < n; j++) v[i].push(i === j ? 1 : 0); }
+    for (var sweep = 0; sweep < 100; sweep++) {
+      var off = 0, diag = 0;
+      for (var p = 0; p < n; p++) {
+        diag += a[p][p] * a[p][p];
+        for (var q = p + 1; q < n; q++) off += a[p][q] * a[p][q];
+      }
+      if (off <= 1e-30 * (diag || 1)) break;
+      for (var p2 = 0; p2 < n; p2++) {
+        for (var q2 = p2 + 1; q2 < n; q2++) {
+          if (a[p2][q2] === 0) continue;
+          var theta = (a[q2][q2] - a[p2][p2]) / (2 * a[p2][q2]);
+          var t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+          var c = 1 / Math.sqrt(t * t + 1), s = t * c;
+          for (var k = 0; k < n; k++) {
+            var akp = a[k][p2], akq = a[k][q2];
+            a[k][p2] = c * akp - s * akq;
+            a[k][q2] = s * akp + c * akq;
+          }
+          for (var k2 = 0; k2 < n; k2++) {
+            var apk = a[p2][k2], aqk = a[q2][k2];
+            a[p2][k2] = c * apk - s * aqk;
+            a[q2][k2] = s * apk + c * aqk;
+          }
+          for (var k3 = 0; k3 < n; k3++) {
+            var vkp = v[k3][p2], vkq = v[k3][q2];
+            v[k3][p2] = c * vkp - s * vkq;
+            v[k3][q2] = s * vkp + c * vkq;
+          }
+        }
+      }
+    }
+    return { values: a.map(function (row, i) { return row[i]; }), vectors: v };
+  }
+
+  // pairs: [[x, y, X, Y], ...], from (x, y) to (X, Y).
+  function split(pairs) {
+    return {
+      src: pairs.map(function (p) { return [p[0], p[1]]; }),
+      dst: pairs.map(function (p) { return [p[2], p[3]]; }),
+    };
+  }
+
+  // How spread out points are: the smaller eigenvalue of their covariance after
+  // normalisation (2 for a perfect spread, 0 for points on one line).
+  function spread(pts) {
+    if (pts.length < 3) return 0;
+    var T = normaliser(pts), sxx = 0, syy = 0, sxy = 0, n = pts.length;
+    pts.forEach(function (p) {
+      var q = applyH(T, p[0], p[1]);
+      sxx += (q.x * q.x) / n; syy += (q.y * q.y) / n; sxy += (q.x * q.y) / n;
+    });
+    var tr = sxx + syy, det = sxx * syy - sxy * sxy;
+    return tr / 2 - Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+  }
+
+  // Least squares affine fit (six unknowns, at least three pairs; exact for
+  // three). Returns the 3 by 3 matrix, or null for pins in a line.
+  function solveAffine(pairs) {
+    if (!pairs || pairs.length < 3) return null;
+    var sd = split(pairs);
+    var T1 = normaliser(sd.src), T2 = normaliser(sd.dst);
+    var N = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], rx = [0, 0, 0], ry = [0, 0, 0];
+    pairs.forEach(function (p) {
+      var a = applyH(T1, p[0], p[1]), b = applyH(T2, p[2], p[3]);
+      var row = [a.x, a.y, 1];
+      for (var i = 0; i < 3; i++) {
+        for (var j = 0; j < 3; j++) N[i][j] += row[i] * row[j];
+        rx[i] += row[i] * b.x;
+        ry[i] += row[i] * b.y;
+      }
+    });
+    var abc = solveLinear(N, rx), def = solveLinear(N, ry);
+    if (!abc || !def) return null;
+    var T2i = invert3(T2);
+    var H = mul3(T2i, mul3([abc[0], abc[1], abc[2], def[0], def[1], def[2], 0, 0, 1], T1));
+    return finite(H) ? H : null;
+  }
+
+  // Projective fit by the direct linear transform (Hartley and Zisserman,
+  // "Multiple View Geometry", algorithm 4.2): each pair gives two equations in
+  // the nine entries of H; the least squares answer is the eigenvector of
+  // A'A with the smallest eigenvalue. Exact for four pairs. Null when the pins
+  // do not pin the plan down (three in a line, say).
+  function solveHomography(pairs) {
+    if (!pairs || pairs.length < 4) return null;
+    var sd = split(pairs);
+    var T1 = normaliser(sd.src), T2 = normaliser(sd.dst);
+    var M = [];
+    for (var i = 0; i < 9; i++) M.push([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    function add(row) {
+      for (var r = 0; r < 9; r++) for (var c = 0; c < 9; c++) M[r][c] += row[r] * row[c];
+    }
+    pairs.forEach(function (p) {
+      var a = applyH(T1, p[0], p[1]), b = applyH(T2, p[2], p[3]);
+      add([-a.x, -a.y, -1, 0, 0, 0, b.x * a.x, b.x * a.y, b.x]);
+      add([0, 0, 0, -a.x, -a.y, -1, b.y * a.x, b.y * a.y, b.y]);
+    });
+    var e = jacobiEigen(M);
+    var order = e.values.map(function (v, k) { return k; }).sort(function (x, y) { return e.values[x] - e.values[y]; });
+    var largest = e.values[order[8]];
+    // A second (near) zero eigenvalue: more than one answer fits.
+    if (!(largest > 0) || e.values[order[1]] < 1e-10 * largest) return null;
+    var h = e.vectors.map(function (row) { return row[order[0]]; });
+    var H = mul3(invert3(T2), mul3(h, T1));
+    var scale = Math.abs(H[8]) > 1e-12 ? H[8] : Math.hypot.apply(null, H);
+    H = H.map(function (x) { return x / scale; });
+    return finite(H) ? H : null;
+  }
+
+  function finite(H) {
+    return H.every(function (x) { return isFinite(x); });
+  }
+
+  // Affine for three pairs, projective for four or more.
+  function solvePairs(pairs) {
+    return pairs.length >= 4 ? solveHomography(pairs) : solveAffine(pairs);
+  }
+
+  // Distance from where the transform puts each source point to its target.
+  function residuals(H, pairs) {
+    return pairs.map(function (p) {
+      var q = applyH(H, p[0], p[1]);
+      return Math.hypot(q.x - p[2], q.y - p[3]);
+    });
+  }
+
+  // A flat frame in metres around the pins' middle (east, north). At estate
+  // scale the error against a proper projection is far below a pin's.
+  function localFrame(points) {
+    var lat0 = 0, lng0 = 0;
+    points.forEach(function (p) { lat0 += p.lat / points.length; lng0 += p.lng / points.length; });
+    return { lat0: lat0, lng0: lng0, k: METRES_PER_DEGREE_LAT, cos: Math.cos((lat0 * Math.PI) / 180) };
+  }
+  function toLocal(f, lat, lng) {
+    return [(lng - f.lng0) * f.k * f.cos, (lat - f.lat0) * f.k];
+  }
+  function fromLocal(f, x, y) {
+    return { lat: f.lat0 + y / f.k, lng: f.lng0 + x / (f.k * f.cos) };
+  }
+
+  // The plan's fit from image pixels to metres on the ground, with each pin's
+  // residual. check is false when there are no spare pins to check against.
+  function fitPlan(points) {
+    if (!points || points.length < 3) return null;
+    var frame = localFrame(points);
+    var pairs = points.map(function (p) { return [p.px, p.py].concat(toLocal(frame, p.lat, p.lng)); });
+    var kind = points.length >= 4 ? "projective" : "affine";
+    var H = solvePairs(pairs);
+    if (!H) return null;
+    var res = residuals(H, pairs);
+    var rms = Math.sqrt(res.reduce(function (s, r) { return s + r * r; }, 0) / res.length);
+    return { kind: kind, H: H, frame: frame, residuals: res, rms: rms, check: points.length > (kind === "affine" ? 3 : 4) };
+  }
+
+  // A transform as CSS for an element whose transform origin is its top
+  // left corner: matrix() when affine, otherwise matrix3d(), which is column
+  // major with the perspective row (g, h, i) in the fourth row.
+  function cssMatrix(M) {
+    if (M[6] === 0 && M[7] === 0 && M[8] === 1) return "matrix(" + [M[0], M[3], M[1], M[4], M[2], M[5]].join(", ") + ")";
+    return "matrix3d(" + [M[0], M[3], 0, M[6], M[1], M[4], 0, M[7], 0, 0, 1, 0, M[2], M[5], 0, M[8]].join(",") + ")";
+  }
+
+  // British National Grid eastings and northings to WGS84, ported from
+  // api/_lib/estate/land.js (Ordnance Survey's inverse transverse Mercator
+  // on Airy 1830, then a Helmert shift to WGS84; good to a few metres).
+  var BNG = {
+    airy: { a: 6377563.396, b: 6356256.909 },
+    grs80: { a: 6378137, b: 6356752.314245 },
+    F0: 0.9996012717, lat0: (49 * Math.PI) / 180, lng0: (-2 * Math.PI) / 180, E0: 400000, N0: -100000,
+    helmert: { tx: 446.448, ty: -125.157, tz: 542.06, s: -20.4894, rx: 0.1502, ry: 0.247, rz: 0.8421 },
+  };
+  function meridionalArc(lat, b, F0, n) {
+    var d = lat - BNG.lat0, s = lat + BNG.lat0;
+    return b * F0 * (
+      (1 + n + (5 / 4) * n * n + (5 / 4) * n * n * n) * d -
+      (3 * n + 3 * n * n + (21 / 8) * n * n * n) * Math.sin(d) * Math.cos(s) +
+      ((15 / 8) * n * n + (15 / 8) * n * n * n) * Math.sin(2 * d) * Math.cos(2 * s) -
+      (35 / 24) * n * n * n * Math.sin(3 * d) * Math.cos(3 * s)
+    );
+  }
+  function bngToOsgb36(E, N) {
+    var a = BNG.airy.a, b = BNG.airy.b, F0 = BNG.F0;
+    var e2 = 1 - (b * b) / (a * a), n = (a - b) / (a + b);
+    var lat = (N - BNG.N0) / (a * F0) + BNG.lat0;
+    var M = meridionalArc(lat, b, F0, n);
+    for (var i = 0; i < 20 && Math.abs(N - BNG.N0 - M) >= 0.00001; i++) {
+      lat += (N - BNG.N0 - M) / (a * F0);
+      M = meridionalArc(lat, b, F0, n);
+    }
+    var sin = Math.sin(lat);
+    var nu = (a * F0) / Math.sqrt(1 - e2 * sin * sin);
+    var rho = (a * F0 * (1 - e2)) / Math.pow(1 - e2 * sin * sin, 1.5);
+    var eta2 = nu / rho - 1;
+    var t = Math.tan(lat), t2 = t * t, t4 = t2 * t2, t6 = t4 * t2;
+    var sec = 1 / Math.cos(lat);
+    var VII = t / (2 * rho * nu);
+    var VIII = (t / (24 * rho * Math.pow(nu, 3))) * (5 + 3 * t2 + eta2 - 9 * t2 * eta2);
+    var IX = (t / (720 * rho * Math.pow(nu, 5))) * (61 + 90 * t2 + 45 * t4);
+    var X = sec / nu;
+    var XI = (sec / (6 * Math.pow(nu, 3))) * (nu / rho + 2 * t2);
+    var XII = (sec / (120 * Math.pow(nu, 5))) * (5 + 28 * t2 + 24 * t4);
+    var XIIA = (sec / (5040 * Math.pow(nu, 7))) * (61 + 662 * t2 + 1320 * t4 + 720 * t6);
+    var dE = E - BNG.E0;
+    var outLat = lat - VII * Math.pow(dE, 2) + VIII * Math.pow(dE, 4) - IX * Math.pow(dE, 6);
+    var outLng = BNG.lng0 + X * dE - XI * Math.pow(dE, 3) + XII * Math.pow(dE, 5) - XIIA * Math.pow(dE, 7);
+    return { lat: (outLat * 180) / Math.PI, lng: (outLng * 180) / Math.PI };
+  }
+  function bngToWgs84(E, N) {
+    var o = bngToOsgb36(E, N);
+    // To earth-centred cartesian on Airy, Helmert shift, back on GRS80.
+    var ell = BNG.airy, e2 = 1 - (ell.b * ell.b) / (ell.a * ell.a);
+    var la = (o.lat * Math.PI) / 180, lo = (o.lng * Math.PI) / 180;
+    var nu = ell.a / Math.sqrt(1 - e2 * Math.pow(Math.sin(la), 2));
+    var x = nu * Math.cos(la) * Math.cos(lo), y = nu * Math.cos(la) * Math.sin(lo), z = (1 - e2) * nu * Math.sin(la);
+    var hp = BNG.helmert, s = hp.s / 1e6;
+    function sec(v) { return ((v / 3600) * Math.PI) / 180; }
+    var rx = sec(hp.rx), ry = sec(hp.ry), rz = sec(hp.rz);
+    var X2 = hp.tx + (1 + s) * x - rz * y + ry * z;
+    var Y2 = hp.ty + rz * x + (1 + s) * y - rx * z;
+    var Z2 = hp.tz - ry * x + rx * y + (1 + s) * z;
+    var g = BNG.grs80, e22 = 1 - (g.b * g.b) / (g.a * g.a);
+    var p = Math.hypot(X2, Y2);
+    var lat = Math.atan2(Z2, p * (1 - e22));
+    for (var i = 0; i < 10; i++) {
+      var nu2 = g.a / Math.sqrt(1 - e22 * Math.pow(Math.sin(lat), 2));
+      lat = Math.atan2(Z2 + e22 * nu2 * Math.sin(lat), p);
+    }
+    return { lat: (lat * 180) / Math.PI, lng: (Math.atan2(Y2, X2) * 180) / Math.PI };
+  }
+
   var P = {
     TILE: TILE, lngToTileX: lngToTileX, latToTileY: latToTileY, tileXToLng: tileXToLng, tileYToLat: tileYToLat,
     pointInRings: pointInRings, ringHectares: ringHectares, ringsToGeometry: ringsToGeometry, bboxOf: bboxOf,
+    applyH: applyH, invert3: invert3, solveAffine: solveAffine, solveHomography: solveHomography, solvePairs: solvePairs,
+    residuals: residuals, fitPlan: fitPlan, cssMatrix: cssMatrix, bngToWgs84: bngToWgs84,
   };
 
   // Under Node (tests) only the maths is wanted.
@@ -210,9 +530,12 @@
       style: function (p, keys) {
         if (p.holding === "in-hand") return { fill: HATCH, stroke: "#616161" };
         if (p.tenancy && keys.tenancy[p.tenancy]) return { fill: keys.tenancy[p.tenancy], stroke: keys.tenancy[p.tenancy], dashed: p.holding === "ended" };
+        // A holding named on an imported plan but not yet linked to a
+        // tenancy: the plan's colour, dashed until someone links it.
+        if (p.holdingColour) return { fill: p.holdingColour, stroke: p.holdingColour, dashed: true };
         return { fill: null, stroke: OUTLINE };
       },
-      text: function (p) { return p.tenant || p.name; },
+      text: function (p) { return p.holdingLabel || p.tenant || p.name; },
     },
     grants: {
       label: "Grants",
@@ -237,7 +560,9 @@
   };
 
   // Remembered between visits to the page in this tab.
-  var saved = { layer: "occupancy", land: "landuse", filter: "", kinds: null, z: null, lat: null, lng: null, select: null, focus: false };
+  var saved = { layer: "occupancy", land: "landuse", filter: "", kinds: null, z: null, lat: null, lng: null, select: null, focus: false, plans: {} };
+  // Object URLs of plan images on the page, revoked when the map is drawn again.
+  var planUrls = [];
 
   function css(el, styles) {
     Object.keys(styles).forEach(function (k) { el.style[k] = styles[k]; });
@@ -270,6 +595,10 @@
       border: "1px solid #E7E3DD", borderRadius: "0", touchAction: "none", userSelect: "none", cursor: "grab", outlineOffset: "2px",
     });
     this.tileLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0" });
+    // Plan images, above the tiles and below everything else.
+    this.plans = [];
+    this.align = null; // { plan, points: [{px, py, lat, lng}], pending: {px, py} or null }
+    this.planLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", overflow: "hidden", pointerEvents: "none" });
     this.svg = document.createElementNS(SVG, "svg");
     css(this.svg, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none", overflow: "visible" });
     this.pinLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", pointerEvents: "none" });
@@ -285,7 +614,7 @@
 
     // A parcel being drawn or reshaped, above the pins. Only the corner
     // handles take the pointer.
-    this.mode = null; // null, "draw" or "edit"
+    this.mode = null; // null, "draw", "edit" or "align"
     this.draft = null; // { rings: [[[lat, lng], ...]], ringsPerPolygon: [n] }
     this.editSvg = document.createElementNS(SVG, "svg");
     css(this.editSvg, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none", overflow: "visible", zIndex: "2" });
@@ -301,6 +630,7 @@
     [controls, credit].forEach(function (c) { c.addEventListener("pointerdown", function (e) { e.stopPropagation(); }); });
 
     this.el.appendChild(this.tileLayer);
+    this.el.appendChild(this.planLayer);
     this.el.appendChild(this.landSvg);
     this.el.appendChild(this.svg);
     this.el.appendChild(this.pinLayer);
@@ -387,6 +717,7 @@
   MapView.prototype.draw = function () {
     this.clamp();
     this.drawTiles();
+    this.drawPlans();
     this.drawParcels();
     this.drawBoundaries();
     this.drawPins();
@@ -513,6 +844,7 @@
     var self = this;
     var svg = this.editSvg;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
+    if (this.mode === "align") return this.drawAlign();
     if (!this.mode || !this.draft) return;
     this.draft.rings.forEach(function (ring, ri) {
       var pts = ring.map(function (pt) { return self.toScreen(pt[0], pt[1]); });
@@ -602,6 +934,136 @@
       c.addEventListener("pointercancel", up);
     });
     return c;
+  };
+
+  // ---- Plan overlays ----------------------------------------------------------
+
+  // The transform from a plan's image pixels to screen pixels now, fitted
+  // to where its pins are on screen: affine for three, projective for more.
+  // While aligning, the pins being moved are used instead of the saved ones.
+  MapView.prototype.planMatrix = function (plan) {
+    var self = this;
+    var pts = this.align && this.align.plan === plan ? this.align.points : plan.controlPoints;
+    if (!pts || pts.length < 3) return null;
+    return solvePairs(pts.map(function (p) {
+      var s = self.toScreen(p.lat, p.lng);
+      return [p.px, p.py, s.x, s.y];
+    }));
+  };
+
+  // The image keeps its own pixel frame (width and height as stored on the
+  // plan) and the CSS transform does the rest, so tiles stay below and the
+  // parcels' SVG above.
+  MapView.prototype.addPlanImage = function (plan, url) {
+    var img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.decoding = "async";
+    css(img, {
+      position: "absolute", left: "0", top: "0", width: plan.imageWidth + "px", height: plan.imageHeight + "px",
+      maxWidth: "none", maxHeight: "none", transformOrigin: "0 0", pointerEvents: "none", display: "none",
+    });
+    img.src = url;
+    if (plan._img) plan._img.remove();
+    plan._img = img;
+    this.planLayer.appendChild(img);
+    this.redraw();
+  };
+
+  MapView.prototype.drawPlans = function () {
+    var self = this;
+    this.plans.forEach(function (plan) {
+      var img = plan._img;
+      if (!img) return;
+      var M = plan.shown ? self.planMatrix(plan) : null;
+      if (!M) { img.style.display = "none"; return; }
+      img.style.display = "block";
+      img.style.opacity = String(plan.opacity);
+      img.style.transform = cssMatrix(M);
+    });
+  };
+
+  function svgEl(name, attrs) {
+    var el = document.createElementNS(SVG, name);
+    Object.keys(attrs).forEach(function (k) { el.setAttribute(k, String(attrs[k])); });
+    return el;
+  }
+
+  // Aligning: each pin is a pair. The square is the pin's spot on the plan
+  // where the current fit puts it; the numbered circle is where it was
+  // pinned on the map. The line between them is the pin's residual. The
+  // circle can be dragged; double-clicking it removes the pin (three stay).
+  MapView.prototype.drawAlign = function () {
+    var self = this;
+    var a = this.align;
+    var svg = this.editSvg;
+    if (!a) return;
+    var M = this.planMatrix(a.plan);
+    a.points.forEach(function (p, i) {
+      var m = self.toScreen(p.lat, p.lng);
+      var q = M ? applyH(M, p.px, p.py) : m;
+      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: q.y.toFixed(1), x2: m.x.toFixed(1), y2: m.y.toFixed(1), stroke: "#9A4A3E", "stroke-width": 2 }));
+      svg.appendChild(svgEl("rect", { x: (q.x - 4).toFixed(1), y: (q.y - 4).toFixed(1), width: 8, height: 8, fill: "#fff", stroke: "#9A4A3E", "stroke-width": 2 }));
+      var c = svgEl("circle", { cx: m.x.toFixed(1), cy: m.y.toFixed(1), r: 9, fill: "#111", stroke: "#fff", "stroke-width": 2 });
+      c.style.pointerEvents = "auto";
+      c.style.cursor = "move";
+      var label = svgEl("text", { x: m.x.toFixed(1), y: m.y.toFixed(1), "text-anchor": "middle", "dominant-baseline": "central", "font-size": 11, "font-weight": 700, fill: "#fff" });
+      label.textContent = String(i + 1);
+      label.style.pointerEvents = "none";
+      self.bindAlignHandle(c, label, p);
+      svg.appendChild(c);
+      svg.appendChild(label);
+    });
+    if (a.pending && M) {
+      var q = applyH(M, a.pending.px, a.pending.py);
+      svg.appendChild(svgEl("circle", { cx: q.x.toFixed(1), cy: q.y.toFixed(1), r: 10, fill: "none", stroke: "#9A4A3E", "stroke-width": 2, "stroke-dasharray": "3 2" }));
+      svg.appendChild(svgEl("line", { x1: (q.x - 14).toFixed(1), y1: q.y.toFixed(1), x2: (q.x + 14).toFixed(1), y2: q.y.toFixed(1), stroke: "#9A4A3E", "stroke-width": 1.5 }));
+      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: (q.y - 14).toFixed(1), x2: q.x.toFixed(1), y2: (q.y + 14).toFixed(1), stroke: "#9A4A3E", "stroke-width": 1.5 }));
+    }
+  };
+
+  // While dragging only the circle and the image move; the whole layer is
+  // redrawn on release (rebuilding it mid-drag would drop the pointer).
+  MapView.prototype.bindAlignHandle = function (c, label, p) {
+    var self = this;
+    c.addEventListener("click", function (e) { e.stopPropagation(); });
+    c.addEventListener("dblclick", function (e) {
+      e.stopPropagation();
+      e.preventDefault();
+      var pts = self.align.points;
+      if (pts.length > 3) {
+        pts.splice(pts.indexOf(p), 1);
+        self.redraw();
+        if (self.opts.onAlignChange) self.opts.onAlignChange();
+      }
+    });
+    c.addEventListener("pointerdown", function (e) {
+      e.stopPropagation();
+      e.preventDefault();
+      c.setPointerCapture(e.pointerId);
+      var rect = self.el.getBoundingClientRect();
+      function move(ev) {
+        var pos = self.toLatLng(ev.clientX - rect.left, ev.clientY - rect.top);
+        p.lat = pos.lat;
+        p.lng = pos.lng;
+        var m = self.toScreen(p.lat, p.lng);
+        c.setAttribute("cx", m.x.toFixed(1));
+        c.setAttribute("cy", m.y.toFixed(1));
+        label.setAttribute("x", m.x.toFixed(1));
+        label.setAttribute("y", m.y.toFixed(1));
+        self.drawPlans();
+      }
+      function up() {
+        c.removeEventListener("pointermove", move);
+        c.removeEventListener("pointerup", up);
+        c.removeEventListener("pointercancel", up);
+        self.redraw();
+        if (self.opts.onAlignChange) self.opts.onAlignChange();
+      }
+      c.addEventListener("pointermove", move);
+      c.addEventListener("pointerup", up);
+      c.addEventListener("pointercancel", up);
+    });
   };
 
   // Only the tiles that cover the view, plus one tile all round so a short
@@ -832,7 +1294,7 @@
     function end(e) {
       delete pointers[e.pointerId];
       if (list().length < 2) pinch = null;
-      if (!list().length) self.el.style.cursor = self.mode === "draw" ? "crosshair" : "grab";
+      if (!list().length) self.el.style.cursor = self.mode === "draw" || self.mode === "align" ? "crosshair" : "grab";
     }
     this.el.addEventListener("pointerup", end);
     this.el.addEventListener("pointercancel", end);
@@ -847,6 +1309,10 @@
         self.draft.rings[0].push([pos.lat, pos.lng]);
         self.drawEdit();
         if (self.opts.onDraftChange) self.opts.onDraftChange();
+        return;
+      }
+      if (self.mode === "align") {
+        if (self.opts.onAlignClick) self.opts.onAlignClick(sx, sy);
         return;
       }
       if (self.mode) return;
@@ -948,7 +1414,15 @@
     function ranked(o) {
       return Object.keys(o).map(function (k) { return o[k]; }).sort(function (a, b) { return b.ha - a.ha; });
     }
-    var keys = { tenancy: {}, grant: {}, tenancies: ranked(ten), grants: ranked(gr), byTenancy: ten };
+    // Plan holdings not linked to a tenancy, grouped by the land module's key.
+    var unl = {};
+    parcels.forEach(function (p) {
+      if (p.holding === "in-hand" || p.tenancy || !p.holdingColour) return;
+      var k = p.holdingKey || p.holdingLabel || p.holdingColour;
+      var u = unl[k] || (unl[k] = { key: k, name: p.holdingLabel || "Unnamed holding", colour: p.holdingColour, ha: 0 });
+      u.ha += p.hectares || 0;
+    });
+    var keys = { tenancy: {}, grant: {}, tenancies: ranked(ten), grants: ranked(gr), byTenancy: ten, unlinked: ranked(unl) };
     keys.tenancies.forEach(function (t, i) { t.colour = keys.tenancy[t.id] = PALETTE[i % PALETTE.length]; });
     keys.grants.forEach(function (g, i) { g.colour = keys.grant[g.id] = PALETTE[i % PALETTE.length]; });
     keys.inHandHa = parcels.filter(function (p) { return p.holding === "in-hand"; }).reduce(function (s, p) { return s + (p.hectares || 0); }, 0);
@@ -966,6 +1440,7 @@
     } else if (key === "holdings") {
       items.push(legendItem(hatchChip(), "In hand, " + ha(keys.inHandHa)));
       keys.tenancies.forEach(function (t) { items.push(legendItem(chip(t.colour), t.name + ", " + ha(t.ha) + (t.live ? "" : " (ended)"))); });
+      keys.unlinked.forEach(function (u) { items.push(legendItem(css(chip(u.colour), { border: "2px dashed " + u.colour, boxSizing: "border-box", opacity: "0.8" }), u.name + ", " + ha(u.ha) + " (from the plan, not linked)")); });
       items.push(legendItem(outlineChip(OUTLINE), "Not recorded"));
     } else if (key === "grants") {
       keys.grants.forEach(function (g) { items.push(legendItem(chip(g.colour), g.name + ", " + ha(g.ha))); });
@@ -1009,6 +1484,7 @@
     if (p.holding === "let") return "Let to " + p.tenant;
     if (p.holding === "ended") return "Linked to an ended tenancy" + (p.tenant ? " (" + p.tenant + ")" : "");
     if (p.holding === "in-hand") return "In hand";
+    if (p.holdingLabel && !p.tenancy) return "On the plan as " + p.holdingLabel + ", not linked to a tenancy yet";
     return "Not recorded";
   }
 
@@ -1062,6 +1538,8 @@
       else if (what === "parcels" || what === "properties") { saved.filter = ""; saved.select = id; }
       saved.focus = true;
     }
+    planUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+    planUrls = [];
     A.show(h("h1", { text: "Estate map" }), h("p", { class: "muted", text: "Loading…" }));
     UI.load().then(function () { return A.api("GET", "mapdata"); }).then(function (data) {
       drawPage(data);
@@ -1153,6 +1631,8 @@
       onMove: function (c) { saved.z = c.z; saved.lat = c.lat; saved.lng = c.lng; updateReadout(); },
       onDraftChange: function () { if (draftInfo) draftInfo(); },
       onFinishDraw: function () { finishDraw(); },
+      onAlignClick: function (sx, sy) { alignClick(sx, sy); },
+      onAlignChange: function () { renderAlign(); },
     });
 
     // "Land shown" is every parcel the filter lets through; "in view" is
@@ -1202,6 +1682,7 @@
     function endMode() {
       view.mode = null;
       view.draft = null;
+      view.align = null;
       draftInfo = null;
       view.el.style.cursor = "grab";
       drawBtn.disabled = false;
@@ -1305,6 +1786,7 @@
           compartment: f.elements.compartment.value,
           inHand: f.elements.inHand.checked,
           geometry: geometry,
+          remarks: shownPlanNote(),
         };
         return A.api("POST", "item", { reg: "parcels" }, body).then(function (r) {
           A.toast("Saved " + r.record.name + ", " + ha(r.record.areaHa) + ".");
@@ -1447,6 +1929,438 @@
 
     var drawBtn = h("button", { type: "button", class: "secondary", text: "Draw a parcel", onclick: function () { startDraw(null); } });
 
+    // ---- Plan overlays ------------------------------------------------------
+
+    var plansReg = UI.reg ? UI.reg("plans") : null;
+    var plansState = { list: [], canEdit: false, loaded: false };
+    var plansBox = css(h("div", { class: "panel", hidden: true }), { margin: "8px 0", padding: "12px 14px" });
+    var plansBtn = h("button", { type: "button", class: "secondary", "aria-expanded": "false", text: "Plans", onclick: function () {
+      plansBox.hidden = !plansBox.hidden;
+      plansBtn.setAttribute("aria-expanded", String(!plansBox.hidden));
+    } });
+
+    function planPrefs(plan) {
+      return saved.plans[plan.id] || (saved.plans[plan.id] = { shown: plan.visible, opacity: plan.opacity });
+    }
+
+    function setPlans(list) {
+      // Keep images already fetched.
+      var old = {}, keep = {};
+      plansState.list.forEach(function (p) { old[p.id] = p; });
+      list.forEach(function (p) { keep[p.id] = true; });
+      // Plans gone (archived elsewhere) take their image with them.
+      plansState.list.forEach(function (p) { if (!keep[p.id] && p._img) p._img.remove(); });
+      list.forEach(function (p) {
+        var o = old[p.id];
+        if (o && o._img && o.document === p.document) { p._img = o._img; p._loading = true; }
+        else if (o && o._img) o._img.remove();
+        var pref = planPrefs(p);
+        p.shown = pref.shown;
+        p.opacity = pref.opacity;
+        if (p.shown) loadPlanImage(p);
+      });
+      plansState.list = list;
+      view.plans = list;
+      plansBtn.textContent = "Plans" + (list.length ? " (" + list.length + ")" : "");
+      renderPlans();
+      view.redraw();
+    }
+
+    function loadPlans() {
+      if (!plansReg) return Promise.resolve();
+      return A.api("GET", "mapplans").then(function (r) {
+        plansState.canEdit = r.canEdit;
+        plansState.loaded = true;
+        setPlans(r.plans || []);
+      }).catch(function (e) {
+        plansBox.textContent = "";
+        plansBox.appendChild(h("p", { class: "error", text: e.message }));
+      });
+    }
+
+    // The image comes through the documents route, which checks access, as
+    // a Blob shown through an object URL (revoked when the page is left).
+    function loadPlanImage(plan) {
+      if (plan._loading || plan._img || !plan.document) return;
+      plan._loading = true;
+      fetch(A.exportUrl("docdownload", { id: plan.document, inline: "1" }), { credentials: "same-origin" }).then(function (r) {
+        if (!r.ok) throw new Error("The image for " + plan.title + " could not be loaded (" + r.status + ").");
+        return r.blob();
+      }).then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        planUrls.push(url);
+        view.addPlanImage(plan, url);
+      }).catch(function (e) {
+        plan._loading = false;
+        plan._error = e.message;
+        renderPlans();
+      });
+    }
+
+    // Opacity and on or off are kept for this tab, and saved on the plan
+    // for people who may change it, so the next visit opens the same way.
+    var prefTimers = {};
+    function keepPrefs(plan) {
+      saved.plans[plan.id] = { shown: plan.shown, opacity: plan.opacity };
+      if (!plansState.canEdit) return;
+      clearTimeout(prefTimers[plan.id]);
+      prefTimers[plan.id] = setTimeout(function () {
+        A.api("PATCH", "item", { reg: "plans", id: plan.id }, { opacity: plan.opacity, visible: plan.shown }).catch(function (e) { A.toast(e.message); });
+      }, 800);
+    }
+
+    function fitText(plan) {
+      if (plan.rmsMetres === null || plan.rmsMetres === undefined) return plan.controlPoints.length + " pins, no spare pin to check the fit yet.";
+      return plan.controlPoints.length + " pins, agreeing to " + plan.rmsMetres.toFixed(1) + " m on average.";
+    }
+
+    function renderPlans() {
+      plansBox.textContent = "";
+      var rows = plansState.list.map(function (plan) {
+        var box = h("input", { type: "checkbox", checked: plan.shown, onchange: function () {
+          plan.shown = box.checked;
+          if (plan.shown) loadPlanImage(plan);
+          keepPrefs(plan);
+          view.redraw();
+        } });
+        var range = h("input", { type: "range", min: "0", max: "1", step: "0.05", value: String(plan.opacity), "aria-label": "Opacity of " + plan.title });
+        css(range, { width: "140px", verticalAlign: "middle" });
+        range.addEventListener("input", function () {
+          plan.opacity = Number(range.value);
+          view.drawPlans();
+        });
+        range.addEventListener("change", function () { keepPrefs(plan); });
+        var warn = plan.rmsMetres !== null && plan.rmsMetres > 15;
+        return css(h("div", null,
+          css(h("label", { class: "check" }, box, " ", h("b", { text: plan.title }), plan.drawing ? h("span", { class: "muted", text: " " + plan.drawing }) : null), { marginRight: "12px" }),
+          css(h("label", { class: "small" }, "Opacity ", range), { marginRight: "12px", whiteSpace: "nowrap" }),
+          h("button", { type: "button", class: "link", text: "Show it", onclick: function () {
+            plan.shown = true; box.checked = true; loadPlanImage(plan); keepPrefs(plan);
+            view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }));
+          } }), " ",
+          plansState.canEdit && plan.document ? h("button", { type: "button", class: "link", text: "Align plan", onclick: function () { box.checked = true; startAlign(plan); } }) : null, " ",
+          h("a", { class: "small", href: "#/reg/plans/" + encodeURIComponent(plan.id), text: "Record" }),
+          h("div", { class: "small " + (warn ? "error" : "muted"), text: plan.document ? fitText(plan) + (warn ? " Check the pins." : "") : "No image attached yet." }),
+          plan._error ? h("div", { class: "small error", text: plan._error }) : null),
+        { padding: "6px 0", borderBottom: "1px solid #E7E3DD" });
+      });
+      A.append(plansBox, [
+        h("h3", { text: "Plans on the map" }),
+        rows.length ? rows : h("p", { class: "small muted", text: "No plans yet. Add a scanned or photographed estate plan to see it over the map and trace parcels from it." }),
+        plansState.canEdit ? css(h("p", null, h("button", { type: "button", class: "secondary", text: "Add plan", onclick: addPlanForm })), { margin: "10px 0 0" }) : null,
+      ]);
+    }
+
+    // The plan the parcel was traced over, for the parcel's notes.
+    function shownPlanNote() {
+      var shown = plansState.list.filter(function (p) { return p.shown && p._img; });
+      if (!shown.length) return "";
+      return "Traced over " + shown.map(function (p) { return p.title + (p.drawing ? " (" + p.drawing + ")" : ""); }).join(", ") + ".";
+    }
+
+    // ---- Aligning a plan's pins ---------------------------------------------
+
+    function startAlign(plan) {
+      if (view.mode) endMode();
+      if (editing) toggleEdit();
+      plan.shown = true;
+      saved.plans[plan.id] = { shown: true, opacity: plan.opacity };
+      loadPlanImage(plan);
+      view.mode = "align";
+      view.align = { plan: plan, points: plan.controlPoints.map(function (p) { return { px: p.px, py: p.py, lat: p.lat, lng: p.lng }; }), pending: null };
+      view.el.style.cursor = "crosshair";
+      drawBtn.disabled = true;
+      renderAlign();
+      view.redraw();
+    }
+
+    function alignClick(sx, sy) {
+      var a = view.align;
+      if (!a) return;
+      if (!a.pending) {
+        // A spot on the plan: back from the screen to image pixels.
+        var M = view.planMatrix(a.plan);
+        var inv = M && invert3(M);
+        if (!inv) return A.toast("The plan is not placed well enough to pick a spot on it.");
+        var q = applyH(inv, sx, sy);
+        if (!(q.x >= 0 && q.y >= 0 && q.x <= a.plan.imageWidth && q.y <= a.plan.imageHeight)) return A.toast("That is outside the plan image. Click a spot on the plan.");
+        a.pending = { px: Math.round(q.x * 100) / 100, py: Math.round(q.y * 100) / 100 };
+      } else {
+        var pos = view.toLatLng(sx, sy);
+        a.points.push({ px: a.pending.px, py: a.pending.py, lat: pos.lat, lng: pos.lng });
+        a.pending = null;
+      }
+      renderAlign();
+      view.redraw();
+    }
+
+    function renderAlign() {
+      var a = view.align;
+      if (!a) return;
+      var fit = fitPlan(a.points);
+      draftInfo = null;
+      panel.textContent = "";
+      var step = a.pending
+        ? "Now click the same spot on the map underneath."
+        : "Click a spot on the plan you can also find on the map, such as a building corner, a wall junction or a gate. Then click where it really is on the map.";
+      var summary;
+      if (!fit) summary = h("p", { class: "small error", text: "These pins do not fix the plan in place. Move one so no three are in a line." });
+      else {
+        var how = fit.kind === "affine" ? "Three pins: the plan is moved, turned and scaled to fit." : "Four or more pins: a perspective fit, which also takes out the slant of a photo.";
+        var check = fit.check
+          ? "The pins agree to " + fit.rms.toFixed(1) + " m on average (root mean square)."
+          : "Add " + (fit.kind === "affine" ? "two more pins" : "one more pin") + " to check the fit.";
+        summary = h("p", { class: "small" + (fit.check && fit.rms > 15 ? " error" : "") }, how + " " + check + (fit.check && fit.rms > 15 ? " Look for the pin with the biggest error." : ""));
+      }
+      var list = h("ol", { class: "small" }, a.points.map(function (p, i) {
+        var res = fit && fit.check ? fit.residuals[i].toFixed(1) + " m" : "";
+        return h("li", null, res ? "Out by " + res + " " : "Pinned ",
+          a.points.length > 3 ? h("button", { type: "button", class: "link", text: "Remove", onclick: function () { a.points.splice(i, 1); renderAlign(); view.redraw(); } }) : null);
+      }));
+      A.append(panel, [
+        h("h2", { text: "Align " + a.plan.title }),
+        h("p", { class: "small muted", text: "Each numbered circle is a pin on the map; the square is the same spot on the plan. Drag a circle to move it, double-click it to remove it. Drag the map to move around as usual. Escape cancels." }),
+        h("p", { class: "small" }, h("b", { text: step })),
+        summary,
+        list,
+        h("p", null,
+          h("button", { type: "button", text: "Save pins", disabled: !fit || null, onclick: saveAlign }), " ",
+          a.pending ? [h("button", { type: "button", class: "secondary", text: "Drop this pin", onclick: function () { a.pending = null; renderAlign(); view.redraw(); } }), " "] : null,
+          h("button", { type: "button", class: "secondary", text: "Cancel", onclick: cancelMode })),
+      ]);
+    }
+
+    function saveAlign() {
+      var a = view.align;
+      if (!a) return;
+      A.api("POST", "planpoints", null, { id: a.plan.id, controlPoints: a.points }).then(function (r) {
+        var plan = a.plan;
+        ["controlPoints", "kind", "rmsMetres", "residuals", "corners", "metresPerPixel"].forEach(function (k) { plan[k] = r.plan[k]; });
+        A.toast("Pins saved for " + plan.title + ".");
+        endMode();
+        renderPlans();
+        select(selectedId ? byId[selectedId] : null);
+      }).catch(function (e) { A.toast(e.message); });
+    }
+
+    // ---- Adding a plan ------------------------------------------------------
+
+    var PLAN_MAX_BYTES = 3.2 * 1000 * 1000;
+    var PLAN_MAX_SIDE = 4000;
+
+    function loadImage(blob) {
+      return new Promise(function (resolve, reject) {
+        var url = URL.createObjectURL(blob);
+        var img = new Image();
+        img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("That file could not be read as an image.")); };
+        img.src = url;
+      });
+    }
+
+    // A JPEG or PNG within 3.2 MB (what one upload carries) and 4000 pixels
+    // a side, made smaller with a canvas when it is not.
+    function prepareImage(file) {
+      if (!/^image\/(jpeg|png)$/.test(file.type)) return Promise.reject(new Error("Choose a JPEG or PNG image."));
+      return loadImage(file).then(function (img) {
+        var w = img.naturalWidth, hgt = img.naturalHeight;
+        if (file.size <= PLAN_MAX_BYTES && Math.max(w, hgt) <= PLAN_MAX_SIDE) return { blob: file, width: w, height: hgt, name: file.name, type: file.type };
+        var scale = Math.min(1, PLAN_MAX_SIDE / Math.max(w, hgt));
+        function attempt(tries) {
+          var canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(hgt * scale));
+          var g = canvas.getContext("2d");
+          g.fillStyle = "#fff";
+          g.fillRect(0, 0, canvas.width, canvas.height);
+          g.drawImage(img, 0, 0, canvas.width, canvas.height);
+          return new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", 0.85); }).then(function (blob) {
+            if (!blob) throw new Error("This browser could not shrink the image. Save it smaller than 3.2 MB and try again.");
+            if (blob.size > PLAN_MAX_BYTES && tries < 6) { scale *= 0.8; return attempt(tries + 1); }
+            if (blob.size > PLAN_MAX_BYTES) throw new Error("The image is still over 3.2 MB when made smaller.");
+            return { blob: blob, width: canvas.width, height: canvas.height, name: file.name.replace(/\.[^.]+$/, "") + ".jpg", type: "image/jpeg" };
+          });
+        }
+        return attempt(0);
+      });
+    }
+
+    function readDataUrl(blob) {
+      return new Promise(function (resolve, reject) {
+        var r = new FileReader();
+        r.onload = function () { resolve(String(r.result)); };
+        r.onerror = function () { reject(new Error("Could not read the image.")); };
+        r.readAsDataURL(blob);
+      });
+    }
+
+    function addPlanForm() {
+      if (view.mode) endMode();
+      if (editing) toggleEdit();
+      var err = A.errorLine();
+      var img = null; // the prepared image
+      var marks = { centre: null, bar: [] };
+      var clickMode = null;
+      var file = h("input", { type: "file", name: "file", accept: "image/jpeg,image/png", required: true });
+      var how = A.select("how", [["grid", "Printed map centre and scale"], ["view", "Fit to the map as it is now"]], "grid");
+      var preview = css(h("div"), { position: "relative", margin: "8px 0", cursor: "crosshair", display: "none" });
+      var previewImg = css(h("img", { alt: "The plan" }), { display: "block", width: "100%", height: "auto" });
+      preview.appendChild(previewImg);
+      var markLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", pointerEvents: "none" });
+      preview.appendChild(markLayer);
+      var clickHelp = h("p", { class: "small muted" });
+      var mpp = h("input", { name: "mpp", inputmode: "decimal", placeholder: "0.5" });
+      var barMetres = h("input", { name: "barMetres", inputmode: "decimal", placeholder: "225" });
+      var gridBox = h("div", null,
+        A.field("Map centre, easting", h("input", { name: "easting", inputmode: "numeric", placeholder: "345860" })),
+        A.field("Map centre, northing", h("input", { name: "northing", inputmode: "numeric", placeholder: "484758" })),
+        h("p", null,
+          h("button", { type: "button", class: "secondary", text: "Mark the centre on the image", onclick: function () { setClick("centre"); } }), " ",
+          h("button", { type: "button", class: "secondary", text: "Measure the scale bar", onclick: function () { marks.bar = []; setClick("bar"); } })),
+        A.field("Scale bar length, metres", barMetres),
+        A.field("Metres per image pixel", mpp),
+        h("p", { class: "small muted", text: "Use the grid reference printed as the map centre, and either the scale bar (click both ends of a known length) or metres per pixel. North is taken as up the image. Pins can be added to correct it afterwards." }));
+      how.addEventListener("change", function () { gridBox.hidden = how.value !== "grid"; });
+
+      function natural(e) {
+        var r = previewImg.getBoundingClientRect();
+        return [((e.clientX - r.left) / r.width) * img.width, ((e.clientY - r.top) / r.height) * img.height];
+      }
+      function dot(pt, colour) {
+        return css(h("span"), {
+          position: "absolute", left: (pt[0] / img.width) * 100 + "%", top: (pt[1] / img.height) * 100 + "%",
+          width: "10px", height: "10px", marginLeft: "-5px", marginTop: "-5px", borderRadius: "50%", background: colour, border: "2px solid #fff", boxShadow: "0 0 0 1px #111",
+        });
+      }
+      function drawMarks() {
+        markLayer.textContent = "";
+        if (!img) return;
+        if (marks.centre) markLayer.appendChild(dot(marks.centre, "#9A4A3E"));
+        marks.bar.forEach(function (b) { markLayer.appendChild(dot(b, "#4C5F73")); });
+      }
+      function setClick(m) {
+        if (!img) return A.toast("Choose the image first.");
+        clickMode = m;
+        clickHelp.textContent = m === "centre" ? "Click the map centre on the image." : "Click one end of the scale bar, then the other.";
+        drawMarks();
+      }
+      function updateScale() {
+        var len = Number(barMetres.value);
+        if (marks.bar.length === 2 && len > 0) {
+          var px = Math.hypot(marks.bar[1][0] - marks.bar[0][0], marks.bar[1][1] - marks.bar[0][1]);
+          if (px > 0) mpp.value = String(Math.round((len / px) * 10000) / 10000);
+        }
+      }
+      barMetres.addEventListener("input", updateScale);
+      preview.addEventListener("click", function (e) {
+        if (!img || !clickMode) return;
+        var pt = natural(e);
+        if (clickMode === "centre") { marks.centre = pt; clickMode = null; clickHelp.textContent = "Centre marked."; }
+        else {
+          marks.bar.push(pt);
+          if (marks.bar.length === 2) { clickMode = null; clickHelp.textContent = "Scale bar measured."; updateScale(); }
+        }
+        drawMarks();
+      });
+      file.addEventListener("change", function () {
+        var f0 = file.files && file.files[0];
+        img = null;
+        preview.style.display = "none";
+        A.setError(err, "");
+        if (!f0) return;
+        prepareImage(f0).then(function (p) {
+          img = p;
+          marks = { centre: null, bar: [] };
+          if (previewImg._url) URL.revokeObjectURL(previewImg._url);
+          previewImg._url = URL.createObjectURL(p.blob);
+          planUrls.push(previewImg._url);
+          previewImg.src = previewImg._url;
+          preview.style.display = "block";
+          clickHelp.textContent = p.width + " by " + p.height + " pixels" + (p.blob === f0 ? "." : ", made smaller to upload.");
+          if (!f.elements.title.value) f.elements.title.value = f0.name.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
+          drawMarks();
+        }).catch(function (e) { A.setError(err, e.message); });
+      });
+
+      // Three pins from the printed grid reference and scale, north up.
+      function gridPins() {
+        var E0 = Number(f.elements.easting.value.replace(/[,\s]/g, "")), N0 = Number(f.elements.northing.value.replace(/[,\s]/g, ""));
+        var m = Number(mpp.value);
+        if (!(E0 > 0 && E0 < 700000) || !(N0 > 0 && N0 < 1300000)) throw new Error("Enter the map centre as British National Grid eastings and northings, such as 345860 and 484758.");
+        if (!(m > 0)) throw new Error("Enter the metres per image pixel, or measure the scale bar.");
+        var c = marks.centre || [img.width / 2, img.height / 2];
+        return [[0.2, 0.2], [0.8, 0.2], [0.5, 0.8]].map(function (k) {
+          var px = img.width * k[0], py = img.height * k[1];
+          var ll = bngToWgs84(E0 + (px - c[0]) * m, N0 - (py - c[1]) * m);
+          return { px: px, py: py, lat: ll.lat, lng: ll.lng };
+        });
+      }
+      // Three pins that lay the image over most of the map as it is now.
+      function viewPins() {
+        var sz = view.size();
+        var k = Math.min((0.8 * sz.w) / img.width, (0.8 * sz.h) / img.height);
+        return [[0.2, 0.2], [0.8, 0.2], [0.5, 0.8]].map(function (q) {
+          var px = img.width * q[0], py = img.height * q[1];
+          var ll = view.toLatLng(sz.w / 2 + (px - img.width / 2) * k, sz.h / 2 + (py - img.height / 2) * k);
+          return { px: px, py: py, lat: ll.lat, lng: ll.lng };
+        });
+      }
+
+      var f = h("form", null,
+        A.field("Image (JPEG or PNG) *", file),
+        preview, clickHelp,
+        A.field("Title *", h("input", { name: "title", required: true, placeholder: "Tenancy plan" })),
+        A.field("Drawing number", h("input", { name: "drawing", placeholder: "KE84-19-01" })),
+        A.field("Plan date", h("input", { name: "planDate", type: "date" })),
+        A.field("Place it by", how),
+        gridBox,
+        h("button", { type: "submit", text: "Add plan" }), " ",
+        h("button", { type: "button", class: "secondary", text: "Cancel", onclick: function () { select(selectedId ? byId[selectedId] : null); } }),
+        err);
+
+      A.submitter(f, err, function () {
+        if (!img) throw new Error("Choose the image first.");
+        var pins = how.value === "grid" ? gridPins() : viewPins();
+        var title = f.elements.title.value.trim();
+        var id = null;
+        return A.api("POST", "item", { reg: "plans" }, {
+          title: title, drawing: f.elements.drawing.value, planDate: f.elements.planDate.value,
+          imageWidth: img.width, imageHeight: img.height, controlPoints: JSON.stringify(pins), opacity: 0.6, visible: true,
+        }).then(function (r) {
+          id = r.record.id;
+          return readDataUrl(img.blob);
+        }).then(function (data) {
+          return A.api("POST", "docupload", null, { filename: img.name, contentType: img.type, dataBase64: data, title: title + " (plan image)", docType: "plan-map", links: ["plans:" + id] });
+        }).catch(function (e) {
+          if (id) { loadPlans(); throw new Error("The plan was saved but its image did not upload: " + e.message); }
+          throw e;
+        }).then(function (u) {
+          return A.api("PATCH", "item", { reg: "plans", id: id }, { document: u.record.id });
+        }).then(function () {
+          saved.plans[id] = { shown: true, opacity: 0.6 };
+          return loadPlans();
+        }).then(function () {
+          var plan = plansState.list.filter(function (p) { return p.id === id; })[0];
+          if (!plan) return;
+          // The image is already here; no need to fetch it back.
+          if (!plan._img) {
+            var url = URL.createObjectURL(img.blob);
+            planUrls.push(url);
+            plan._loading = true;
+            view.addPlanImage(plan, url);
+          }
+          plansBox.hidden = false;
+          plansBtn.setAttribute("aria-expanded", "true");
+          if (how.value === "grid") view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }));
+          A.toast("Plan added. Now pin it: click a spot on the plan, then the same spot on the map.");
+          startAlign(plan);
+        });
+      });
+      draftInfo = null;
+      panel.textContent = "";
+      A.append(panel, [h("h2", { text: "Add a plan" }), h("p", { class: "small muted", text: "A scanned or photographed estate plan, laid over the map so parcels can be traced from it." }), f]);
+    }
+
     var unplaced = data.properties.length - data.placed;
     var tools = h("div", null,
       UI.tabs("map"),
@@ -1457,7 +2371,9 @@
         A.field("Find", h("span", null, search, names))), { alignItems: "flex-end", gap: "12px", flexWrap: "wrap" }),
       css(h("p", null,
         data.canPosition ? [editBtn, " ", geoBtn, " "] : null,
-        hasLand ? [drawBtn, " ", h("a", { class: "button secondary", href: "#/land", text: "Land and woodland" }), " "] : null), { margin: "8px 0" }),
+        hasLand ? [drawBtn, " ", h("a", { class: "button secondary", href: "#/land", text: "Land and woodland" }), " "] : null,
+        plansReg ? plansBtn : null), { margin: "8px 0" }),
+      plansReg ? plansBox : null,
       h("div", null, kindBoxes),
       editNote,
       !data.canPosition ? h("p", { class: "info-box", text: "The properties register has no position fields yet, so pins can't be placed." }) : null,
@@ -1510,6 +2426,8 @@
     }
     updateReadout();
     view.redraw();
+    renderPlans();
+    loadPlans();
   }
 
   function median(xs) {
