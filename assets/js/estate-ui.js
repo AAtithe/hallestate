@@ -183,16 +183,18 @@
   // Tabs grouped by what people come to do. Keys are register names or a
   // module page's key; anything a later module adds lands under "More".
   var TAB_GROUPS = [
-    ["Overview", ["overview", "calendar", "map", "boardpack"]],
-    ["Tenants and maintenance", ["casesboard", "cases", "comms", "repairsboard", "repairs", "maintenance", "inspections"]],
-    ["Property", ["properties", "tenancies", "rentroll", "rentreview", "leases"]],
-    ["Land", ["land", "parcels"]],
+    ["Overview", ["overview", "scorecard", "health", "calendar", "map", "boardpack"]],
+    ["Tenants and maintenance", ["casesboard", "cases", "comms", "portal", "mailunfiled", "repairsboard", "repairs", "maintenance", "inspections", "jobsheets", "contractors"]],
+    ["Property", ["properties", "tenancies", "rentroll", "directdebit", "rentreview", "leases"]],
+    ["Finance", ["finance"]],
+    ["Land", ["land", "parcels", "fieldapp", "fieldRecords", "treeSafety", "natcap", "carbonProjects", "bngSites", "schemeOptions", "timberInventory", "natcaprates"]],
     ["Compliance", ["gaps", "certificates", "obligations", "insurance"]],
     ["Grants", ["grants", "grantincome", "evidence"]],
     ["Governance", ["risks", "decisions"]],
-    ["Data", ["library", "documents", "import", "xero"]],
+    ["Tax", ["tax", "heritageUndertakings", "optionsToTax"]],
+    ["Data", ["library", "documents", "import", "spreadsheets", "xero"]],
   ];
-  var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks", casesboard: "Case board", cases: "All cases", comms: "Communications", maintenance: "Planned maintenance" };
+  var TAB_LABELS = { repairsboard: "Repairs board", repairs: "All repairs", risks: "Risks", casesboard: "Case board", cases: "All cases", comms: "Communications", maintenance: "Planned maintenance", jobsheets: "Job sheets", contractors: "Contractors", portal: "Tenant portal", mailunfiled: "Unfiled emails", natcap: "Natural capital", natcaprates: "Natural capital rates", timberInventory: "Timber" };
 
   // Register tab labels for before /api/estate meta has loaded; meta wins
   // once it arrives.
@@ -243,6 +245,14 @@
     risks: ["governance"], decisions: ["governance"], boardpack: ["governance"],
     xero: ["finance"], xeroLines: ["finance"], rentReceipts: ["finance"],
     people: ["people"], tickets: ["people"], teamchart: ["people"],
+    scorecard: ["governance"], health: ["governance"], spreadsheets: ["governance"], healthTargets: ["governance"],
+    finance: ["finance"], valuations: ["finance"], budgets: ["finance"], cashLines: ["finance"],
+    directdebit: ["finance"], mandates: ["finance"], ddPayments: ["finance"],
+    jobsheets: ["maintenance"], contractors: ["maintenance"], jobSheets: ["maintenance"], treeSafety: ["maintenance"],
+    portal: ["lettings"], mailunfiled: ["lettings"], portalAccess: ["lettings"], mailItems: ["lettings"],
+    fieldapp: ["land", "grants", "maintenance"], fieldRecords: ["land"], plans: ["land"],
+    natcap: ["grants"], natcaprates: ["grants"], carbonProjects: ["grants"], carbonUnits: ["grants"], bngSites: ["grants"], bngAllocations: ["grants"], schemeOptions: ["grants"], timberInventory: ["grants"],
+    tax: ["owner"], ihtAssets: ["owner"], heritageUndertakings: ["owner"], optionsToTax: ["owner"], taxEntries: ["owner"],
   };
   function canKey(key, level) {
     if (!A.can) return true;
@@ -280,7 +290,7 @@
   UI.tabs = tabs;
 
   function peopleTabs() { return null; }
-  UI.extraTabs = [];
+  UI.extraTabs = [["/field/", "Field app", "fieldapp"]];
 
   function overview() {
     A.show(h("h1", { text: "Estate" }), h("p", { class: "muted", text: "Loading…" }));

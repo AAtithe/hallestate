@@ -82,6 +82,26 @@ const REGISTER_GROUP = {
   obligations: "compliance",
   policies: "compliance",
   parcels: "land",
+  plans: "land",
+  fieldRecords: "land",
+  treeSafety: "maintenance",
+  contractors: "maintenance",
+  jobSheets: "maintenance",
+  portalAccess: "lettings",
+  mailItems: "lettings",
+  valuations: "finance",
+  budgets: "finance",
+  cashLines: "finance",
+  mandates: "finance",
+  ddPayments: "finance",
+  healthTargets: "governance",
+  spreadsheets: "governance",
+  carbonProjects: "grants",
+  carbonUnits: "grants",
+  bngSites: "grants",
+  bngAllocations: "grants",
+  schemeOptions: "grants",
+  timberInventory: "grants",
   grants: "grants",
   grantPayments: "grants",
   evidence: "grants",
@@ -105,7 +125,16 @@ const MODULE_GROUP = {
   compliance: "compliance",
   insurance: "compliance",
   land: "land",
+  plans: "land",
+  field: "land",
   map: "land",
+  contractors: "maintenance",
+  portal: "lettings",
+  maillog: "lettings",
+  finance: "finance",
+  directdebit: "finance",
+  health: "governance",
+  natcap: "grants",
   grants: "grants",
   evidence: "grants",
   xero: "finance",
@@ -113,6 +142,10 @@ const MODULE_GROUP = {
   people: "people",
   documents: DOCUMENTS,
 };
+
+// Deliberately owner only: inheritance tax, heritage and VAT planning. Listed
+// so a missing mapping elsewhere is still caught as an oversight.
+const OWNER_ONLY = ["tax", "ihtAssets", "heritageUndertakings", "optionsToTax", "taxEntries"];
 
 // Module routes that need something other than their module's group.
 // { any: [groups] } passes with the level on any one of them; "owner" is owner
@@ -124,6 +157,10 @@ const ROUTE_GROUP = {
   "POST mapmove": "lettings",
   "GET xeroconnect": "owner",
   "POST xerodisconnect": "owner",
+  "POST backupverify": "owner",
+  "GET arrearsexceptions": { any: ["finance", "lettings"] },
+  "GET fielddata": { any: ["land", "grants", "maintenance"] },
+  "POST fieldsync": { any: ["land", "grants", "maintenance"] },
 };
 
 function isOwner(user) {
@@ -235,6 +272,7 @@ module.exports = {
   AREA_GROUP,
   DOCUMENTS,
   REGISTER_GROUP,
+  OWNER_ONLY,
   MODULE_GROUP,
   ROUTE_GROUP,
   isOwner,

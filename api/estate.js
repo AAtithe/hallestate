@@ -309,7 +309,35 @@ async function digest(req, res) {
   if (!secret || req.headers.authorization !== `Bearer ${secret}`) return res.status(401).json({ error: "Not allowed." });
   const compliance = E.MODULES.find((m) => m.name === "compliance");
   if (!compliance || !compliance.sendDigest) return res.status(200).json({ sent: false, reason: "No digest yet." });
-  const result = await compliance.sendDigest(E.context(), { calendar: (ctx) => calendar(ctx, { role: "owner" }, null, core.addMonthsExact(ctx.today, 2)) });
+  const ctx = E.context();
+  // Before the email: check last night's backup and take this week's data
+  // health snapshot, so the scorecard's week-on-week change is real.
+  const health = E.MODULES.find((m) => m.name === "health");
+  try {
+    const bc = require("./_lib/backupcheck");
+    if (bc.isConfigured()) await bc.verify();
+    if (health && health.snapshot) await health.snapshot(ctx);
+  } catch (err) {
+    console.error("Health snapshot failed", err);
+  }
+  // Each module with a digest adds its lines, in this order. Tax stays out:
+  // the digest goes to the office list, and inheritance tax is for owners.
+  const extras = ["health", "finance", "directdebit", "contractors", "maillog", "natcap", "field"]
+    .map((name) => E.MODULES.find((m) => m.name === name))
+    .filter((m) => m && typeof m.digest === "function");
+  const extra = async (c) => {
+    const out = [];
+    for (const m of extras) {
+      try {
+        const lines = await m.digest(c);
+        if (Array.isArray(lines) && lines.length) out.push(...lines, "");
+      } catch (err) {
+        console.error(`Digest lines from ${m.name} failed`, err);
+      }
+    }
+    return out;
+  };
+  const result = await compliance.sendDigest(ctx, { calendar: (c) => calendar(c, { role: "owner" }, null, core.addMonthsExact(c.today, 2)), extra });
   return res.status(200).json(result);
 }
 
@@ -317,6 +345,10 @@ module.exports = async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Robots-Tag", "noindex");
   const q = query(req);
+  if (q.r === "maillog" && req.method === "GET") {
+    const maillog = E.MODULES.find((m) => m.name === "maillog");
+    if (maillog && maillog.cron) return maillog.cron(req, res);
+  }
   if (q.r === "digest" && req.method === "GET") return digest(req, res).catch((err) => {
     console.error("Digest failed", err);
     res.status(500).json({ error: "Digest failed." });

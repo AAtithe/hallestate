@@ -13,6 +13,7 @@ its own folder. Edit the shared pieces here, never by hand in the pages.
 """
 import json
 import pathlib
+import os
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -174,6 +175,9 @@ def vercel_config():
         if key == "estate":
             # The estate backend lives on the estate domain only.
             rewrites.append({"source": "/admin/:path*", "has": host_match, "destination": "/admin/:path*"})
+            # Tenant portal, contractor job sheets and the woodland field app.
+            for app in ("portal", "jobs", "field"):
+                rewrites.append({"source": f"/{app}/:path*", "has": host_match, "destination": f"/{app}/:path*"})
         rewrites.append({"source": "/api/:path*", "has": host_match, "destination": "/api/:path*"})
         rewrites.append({"source": "/:path*", "has": host_match, "destination": f"/{key}/:path*"})
     # Previews and any unmatched host land on the estate home.
@@ -191,15 +195,46 @@ def vercel_config():
             {"key": "X-Frame-Options", "value": "DENY"},
             {"key": "Referrer-Policy", "value": "same-origin"},
             {"key": "Cache-Control", "value": "no-store"},
-            {"key": "Content-Security-Policy", "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self' https://*.sharepoint.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"},
+            {"key": "Content-Security-Policy", "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://*.sharepoint.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"},
         ],
     }]
+    private = [
+        {"key": "X-Robots-Tag", "value": "noindex, nofollow"},
+        {"key": "X-Frame-Options", "value": "DENY"},
+        {"key": "Cache-Control", "value": "no-store"},
+    ]
+    fonts = "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com"
+    tail = "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    headers += [
+        {"source": "/portal/:path*", "headers": private + [
+            {"key": "Referrer-Policy", "value": "same-origin"},
+            {"key": "Content-Security-Policy", "value": f"default-src 'self'; {fonts}; img-src 'self' data: blob:; connect-src 'self'; {tail}"},
+        ]},
+        # The job link carries its token: never send it on in a Referer.
+        {"source": "/jobs/:path*", "headers": private + [
+            {"key": "Referrer-Policy", "value": "no-referrer"},
+            {"key": "Content-Security-Policy", "value": f"default-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; {tail}"},
+        ]},
+        # The service worker fetches map tiles itself, so the tile host is in connect-src.
+        {"source": "/field/:path*", "headers": private + [
+            {"key": "Referrer-Policy", "value": "same-origin"},
+            {"key": "Service-Worker-Allowed", "value": "/field/"},
+            {"key": "Content-Security-Policy", "value": f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://tile.openstreetmap.org; worker-src 'self'; manifest-src 'self'; {tail}"},
+        ]},
+        {"source": "/assets/js/field.js", "headers": [{"key": "Cache-Control", "value": "no-cache"}]},
+        {"source": "/assets/css/field.css", "headers": [{"key": "Cache-Control", "value": "no-cache"}]},
+    ]
     # Monday 07:00 UTC: the estate compliance digest (needs CRON_SECRET and ESTATE_DIGEST_TO).
     # 02:30 UTC daily: snapshot of the whole database to Vercel Blob (needs BLOB_READ_WRITE_TOKEN).
     crons = [
         {"path": "/api/estate/?r=digest", "schedule": "0 7 * * 1"},
         {"path": "/api/admin/?r=backup", "schedule": "30 2 * * *"},
     ]
+    # Outlook email logging. Vercel Hobby allows crons once a day at most, so
+    # the default is 06:10 daily; on Pro set ESTATE_MAILLOG_CRON=15 at sync
+    # time for every 15 minutes. It does nothing until MAILLOG_MAILBOX is set.
+    every = os.environ.get("ESTATE_MAILLOG_CRON", "")
+    crons.append({"path": "/api/estate/?r=maillog", "schedule": f"*/{every} * * * *" if every.isdigit() else "10 6 * * *"})
     return {"cleanUrls": True, "trailingSlash": True, "crons": crons, "headers": headers, "redirects": redirects, "rewrites": rewrites}
 
 

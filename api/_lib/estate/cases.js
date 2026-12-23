@@ -75,7 +75,7 @@ const CATEGORIES = [
   ["general-enquiry", "General enquiry"],
   ["other", "Other"],
 ];
-const RAISED_HOW = [["phone", "Phone"], ["email", "Email"], ["text", "Text message"], ["letter", "Letter"], ["in-person", "In person"], ["inspection", "Found on inspection"], ["staff", "Raised by staff"]];
+const RAISED_HOW = [["phone", "Phone"], ["email", "Email"], ["portal", "Tenant portal"], ["text", "Text message"], ["letter", "Letter"], ["in-person", "In person"], ["inspection", "Found on inspection"], ["staff", "Raised by staff"]];
 const PRIORITIES = [["emergency", "Emergency"], ["urgent", "Urgent"], ["normal", "Normal"], ["low", "Low"]];
 const STATUSES = [
   ["new", "New"],
@@ -89,15 +89,15 @@ const STATUSES = [
 const OPEN = ["new", "acknowledged", "in-progress", "waiting-tenant", "waiting-contractor"];
 const SATISFIED = [["yes", "Yes"], ["no", "No"], ["not-asked", "Not asked"]];
 const DIRECTIONS = [["in", "In, from them"], ["out", "Out, from us"], ["internal", "Internal note"]];
-const CHANNELS = [["phone", "Phone"], ["email", "Email"], ["text", "Text message"], ["letter", "Letter"], ["visit", "Visit"], ["meeting", "Meeting"], ["note", "Note"]];
-const WRITTEN = ["email", "letter", "text"];
+const CHANNELS = [["phone", "Phone"], ["email", "Email"], ["portal", "Tenant portal"], ["text", "Text message"], ["letter", "Letter"], ["visit", "Visit"], ["meeting", "Meeting"], ["note", "Note"]];
+const WRITTEN = ["email", "portal", "letter", "text"];
 const label = (list, v) => (list.find((o) => o[0] === v) || [v, v || ""])[1];
 
 // Cases that are also repairs, and how they map onto the repairs register.
 const REPAIR_CATEGORIES = ["repair", "damp-mould"];
 const REPAIR_PRIORITY = { emergency: "emergency", urgent: "urgent", normal: "routine", low: "routine" };
-const REPAIR_HOW = { phone: "phone", email: "email", text: "text", letter: "letter", "in-person": "in-person", inspection: "inspection" };
-const FIRST_CHANNEL = { phone: "phone", email: "email", text: "text", letter: "letter", "in-person": "visit", inspection: "visit", staff: "note" };
+const REPAIR_HOW = { phone: "phone", email: "email", portal: "email", text: "text", letter: "letter", "in-person": "in-person", inspection: "inspection" };
+const FIRST_CHANNEL = { phone: "phone", email: "email", portal: "portal", text: "text", letter: "letter", "in-person": "visit", inspection: "visit", staff: "note" };
 
 // --------------------------------------------------------------------------
 // Small helpers

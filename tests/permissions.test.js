@@ -102,8 +102,13 @@ test("presets are as agreed and use only known groups and levels", () => {
 });
 
 test("every register and every module is mapped to a group; unknown ones are owner only", () => {
-  for (const name of Object.keys(E.REGISTERS)) assert.ok(P.REGISTER_GROUP[name], `register ${name} has no permission group`);
-  for (const mod of E.MODULES) assert.ok(P.MODULE_GROUP[mod.name], `module ${mod.name} has no permission group`);
+  for (const name of Object.keys(E.REGISTERS)) assert.ok(P.REGISTER_GROUP[name] || P.OWNER_ONLY.includes(name), `register ${name} has no permission group`);
+  for (const mod of E.MODULES) assert.ok(P.MODULE_GROUP[mod.name] || P.OWNER_ONLY.includes(mod.name), `module ${mod.name} has no permission group`);
+  // Owner-only areas really are: no group reaches them.
+  for (const name of P.OWNER_ONLY) {
+    assert.equal(P.REGISTER_GROUP[name] || P.MODULE_GROUP[name], undefined, name);
+    assert.equal(P.canRegister({ role: "member", permissions: Object.fromEntries(P.GROUP_KEYS.map((k) => [k, "edit"])) }, name), false, name);
+  }
   for (const g of [...Object.values(P.REGISTER_GROUP), ...Object.values(P.MODULE_GROUP)]) assert.ok(P.GROUP_KEYS.includes(g) || g === P.DOCUMENTS, g);
   const everyone = { role: "member", permissions: P.PRESETS.find((p) => p.key === "board").permissions };
   assert.equal(P.canRegister(everyone, "stables"), false);

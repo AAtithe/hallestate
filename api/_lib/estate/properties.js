@@ -497,7 +497,7 @@ const rentReceipts = {
     { key: "tenancy", label: "Tenancy", type: "ref", ref: "tenancies", required: true },
     { key: "date", label: "Received", type: "date", required: true },
     { key: "amount", label: "Amount", type: "money", required: true },
-    { key: "method", label: "How", type: "select", options: [["bank", "Bank transfer"], ["standing-order", "Standing order"], ["cash", "Cash"], ["cheque", "Cheque"], ["other", "Other"]] },
+    { key: "method", label: "How", type: "select", options: [["bank", "Bank transfer"], ["standing-order", "Standing order"], ["cash", "Cash"], ["cheque", "Cheque"], ["direct-debit", "Direct Debit"], ["other", "Other"]] },
     { key: "reference", label: "Reference", type: "text" },
   ],
 };
