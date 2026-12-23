@@ -244,6 +244,30 @@ Optional settings: `ESTATE_REPLY_TO` (where tenant replies go), `ESTATE_OFFICE_P
 | Plan overlays | A surveyor's plan (scan or photo, JPEG or PNG) uploaded to Documents and laid over the live map as a see-through layer. Placed from its printed BNG map centre and scale, then lined up with pins: 3 pins fit it straight, 4 or more also correct a photo taken at an angle. The error at each pin shows in metres; over 15 m is flagged. Opacity and on or off per plan. |
 | Shapefile import | Land import takes a zipped shapefile (or loose .shp, .dbf, .prj), GeoJSON or KML, in British National Grid or WGS84. Each shape's tenant or holding label is matched to a live tenancy (exact, likely or none; never guessed when it fits two), Fields and Woodlands go in hand, and the plan label is kept on the parcel so an unmatched holding still shows on the map, dashed, until someone links it. |
 
+### Running the estate on the numbers
+
+| Area | What it does |
+|---|---|
+| Scorecard | Four numbers every Monday with the change on last week: rent arrears, compliance overdue, repairs past their deadline, data health. Click a figure for the records behind it. |
+| Data health | One score out of 100 from checks such as records to confirm, tenancies with no start date or rent, missing certificates, land not linked to a tenancy, properties with no position. Each check has an owner, a target count and a date; a snapshot each week gives the burn-down. Also the backup restore check and the spreadsheet retirement register. |
+| Finance | Net yield by asset (rent less repairs, maintenance, coded Xero costs and apportioned insurance, against capital value), reversion (market rent register, gap to passing rent, ranked by pounds with the earliest date each can move), budget against actual by business line, 13-week cash forecast. |
+| Direct Debit | GoCardless mandates and collection runs; confirmed payments become rent receipts, failures reverse them. Arrears become an exception list. Webhook at `/api/gocardless-webhook/`. |
+| Tax (owner only) | Inheritance tax relief by asset and by owner under the April 2026 rules, heritage undertakings, Making Tax Digital quarterly property figures (no submission), VAT options to tax. Every rate is a setting with its source and date. |
+| Natural capital | Woodland carbon, biodiversity units, stewardship options by parcel reconciled to each agreement, timber inventory and felling forecast, a 10-year income table. Prices are blank until entered with a source. |
+| Tenant portal | `/portal/`: tenants sign in by emailed link, report repairs with photos, follow requests, message the office, download their certificates and see their rent statement. |
+| Email logging | Reads the estate office mailbox through Microsoft Graph and files tenant emails on their case; the rest wait on Unfiled emails. |
+| Contractors | Contractor register with insurance and registration warnings; job sheets sent by link (`/jobs/`) to accept, book, update, upload photos, invoices and certificates. |
+| Field app | `/field/`: installable phone app for the woodland team. Map with GPS and the parcel you are in, photo evidence, tree safety and felling records, saved offline and sent when there is signal. |
+| Map | Full-screen with floating panels: search, layers, legend with hectares, details drawer, hover cards, smooth zoom, measuring, PNG export, muted and optional aerial base map, mobile layout. |
+
+Settings for these (all optional until used):
+
+- Direct Debit: `GOCARDLESS_ACCESS_TOKEN`, `GOCARDLESS_WEBHOOK_SECRET`, `GOCARDLESS_ENV` (`live`, otherwise sandbox), `GOCARDLESS_REDIRECT_URI`.
+- Tenant portal: `ESTATE_PORTAL_URL`, `ESTATE_PORTAL_NOTIFY`, `ESTATE_RENT_PAYMENT_DETAILS`, `ESTATE_PORTAL_INVITE_ONLY=1` to admit invited addresses only.
+- Email logging: `MAILLOG_MAILBOX`, and `MAILLOG_TENANT_ID`, `MAILLOG_CLIENT_ID`, `MAILLOG_CLIENT_SECRET` (default to the SharePoint app). Grant Graph `Mail.Read` (application) and restrict it to that one mailbox with Exchange RBAC for Applications, or the app can read every mailbox. Runs daily at 06:10 by default; on Vercel Pro run `ESTATE_MAILLOG_CRON=15 python3 scripts/sync.py` for every 15 minutes.
+- Job sheet links: `ESTATE_ADMIN_URL`.
+- Aerial map: `MAP_AERIAL_URL` (https, with `{z}`, `{x}`, `{y}`), `MAP_AERIAL_ATTRIBUTION`, `MAP_AERIAL_MAX_ZOOM`; add the tile host to `img-src` in `scripts/sync.py`.
+
 ### Team and access
 
 Each person has their own sign-in and a role. Owners see and change everything and manage the team. Members have a permission for each of eleven groups, set to none, view or edit: Halecat bookings, Firewood, Orchards shop, Lettings (properties, tenancies, rent reviews, leases, cases and communications), Maintenance (repairs, inspections, planned maintenance), Compliance (certificates, obligations, insurance), Land, Grants, Finance (rent received, Xero, takings, customers, exports), Governance (risks, decisions, board pack) and People (staff records). The server enforces it on every request; menus show only what the person can use. A document opens only for someone who can view every record it is attached to.

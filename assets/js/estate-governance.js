@@ -17,7 +17,7 @@
   var RATING_COLOUR = { critical: "#A65A4C", high: "#C49272", medium: "#DCC79A", low: "#A9B89C", unscored: "#D8D3CB" };
   // Quiet tints for the rating pills: [background, text].
   var RATING_TINT = { critical: ["#F6EAE6", "#9A4A3E"], high: ["#F5EBE3", "#94603F"], medium: ["#F6F0E2", "#8A6D35"], low: ["#EEF2EC", "#4E6B51"], unscored: ["#F1EFEB", "#6E6A64"] };
-  var MODULE_NAMES = { properties: "Property and tenancies", compliance: "Compliance", grants: "Grants", people: "People", repairs: "Repairs", evidence: "Grant evidence", insurance: "Insurance", governance: "Governance", xero: "Accounts", map: "Map" };
+  var MODULE_NAMES = { properties: "Property and tenancies", compliance: "Compliance", grants: "Grants", people: "People", repairs: "Repairs", evidence: "Grant evidence", insurance: "Insurance", governance: "Governance", xero: "Accounts", map: "Map", health: "Scorecard and data health", finance: "Finance", natcap: "Natural capital", directdebit: "Direct Debit", contractors: "Contractors", field: "Field records", portal: "Tenant portal", maillog: "Email logging" };
 
   function ratingOf(score) {
     if (!score) return "unscored";

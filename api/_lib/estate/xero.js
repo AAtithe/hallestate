@@ -206,7 +206,14 @@ function bestMatch(line, data) {
   return { ...top, confidence };
 }
 
+// GoCardless pays rent out in lumps. Each payment is already a rent receipt,
+// recorded from GoCardless itself, so a payout must never match as rent again.
+const DIRECT_DEBIT_PAYOUT = /gocardless/i;
+
 function suggestion(line, data) {
+  if (DIRECT_DEBIT_PAYOUT.test(`${line.contact || ""} ${line.reference || ""}`)) {
+    return { status: "unmatched", matchReg: null, matchId: null, confidence: 0, matchNote: "Direct Debit payout, receipts recorded from GoCardless" };
+  }
   const m = bestMatch(line, data);
   if (m && m.confidence >= THRESHOLD) {
     return { status: "suggested", matchReg: m.reg, matchId: m.id, confidence: m.confidence, matchNote: m.why.join(", ") };

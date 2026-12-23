@@ -490,6 +490,14 @@ async function digest(ctx, opts = {}) {
   lines.push(...(overdue.length ? overdue.slice(0, 40).map(itemLine) : ["- nothing"]));
   lines.push("", `Due in the next 30 days (${due.length}):`);
   lines.push(...(due.length ? due.slice(0, 40).map(itemLine) : ["- nothing"]));
+  // Other modules add their own few lines (scorecard, cash, Direct Debit).
+  if (opts.extra) {
+    try {
+      lines.push("", ...(await opts.extra(ctx)));
+    } catch (err) {
+      console.error("Digest extra failed", err);
+    }
+  }
   lines.push("", `The full calendar: ${DIGEST_LINK}`);
   return { lines, overdue: overdue.length, due: due.length, gaps: g.total };
 }

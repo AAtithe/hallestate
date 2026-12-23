@@ -273,3 +273,56 @@ test("browser parcel helpers: hit test with holes, area, rings back to GeoJSON",
   assert.equal(multi.coordinates.length, 2);
   assert.deepEqual(browser.bboxOf([outer]), [54.25, -2.88, 54.26, -2.87]);
 });
+
+test("aerial imagery is offered only when a safe tile template is set", () => {
+  assert.equal(M.aerialConfig({}), null);
+  assert.equal(M.aerialConfig({ MAP_AERIAL_URL: "http://tiles.example.com/{z}/{x}/{y}.jpg" }), null, "https only");
+  assert.equal(M.aerialConfig({ MAP_AERIAL_URL: "https://tiles.example.com/{z}/{x}.jpg" }), null, "needs z, x and y");
+  assert.equal(M.aerialConfig({ MAP_AERIAL_URL: "not a url {z}{x}{y}" }), null);
+  const a = M.aerialConfig({ MAP_AERIAL_URL: "https://tiles.example.com/aerial/{z}/{x}/{y}{r}.jpg?key=abc", MAP_AERIAL_ATTRIBUTION: "Imagery: Example Ltd", MAP_AERIAL_MAX_ZOOM: "20" });
+  assert.deepEqual(a, { url: "https://tiles.example.com/aerial/{z}/{x}/{y}{r}.jpg?key=abc", host: "tiles.example.com", attribution: "Imagery: Example Ltd", maxZoom: 20, retina: true });
+  const b = M.aerialConfig({ MAP_AERIAL_URL: "https://img.example.org/{z}/{y}/{x}", MAP_AERIAL_MAX_ZOOM: "99" });
+  assert.equal(b.attribution, "Aerial imagery");
+  assert.equal(b.maxZoom, 19);
+  assert.equal(b.retina, false);
+});
+
+test("mapdata carries base maps, lease dates and open cases for the detail drawer", async (t) => {
+  const saved = { url: process.env.MAP_AERIAL_URL, attr: process.env.MAP_AERIAL_ATTRIBUTION };
+  t.after(() => {
+    if (saved.url === undefined) delete process.env.MAP_AERIAL_URL; else process.env.MAP_AERIAL_URL = saved.url;
+    if (saved.attr === undefined) delete process.env.MAP_AERIAL_ATTRIBUTION; else process.env.MAP_AERIAL_ATTRIBUTION = saved.attr;
+  });
+  delete process.env.MAP_AERIAL_URL;
+  let d = await mapdata();
+  assert.deepEqual(d.basemaps, { osm: true, aerial: null });
+
+  process.env.MAP_AERIAL_URL = "https://aerial.example.com/{z}/{x}/{y}.jpg";
+  process.env.MAP_AERIAL_ATTRIBUTION = "Imagery: Example";
+  const farm = await add("properties", { name: "Map Drawer Farm", kind: "farm", acres: 100, lat: 54.25, lng: -2.87 });
+  const ten = await add("tenancies", { property: farm.id, tenant: "D. Drawer", tenancyType: "fbt", status: "current", rent: 1200000, startDate: "2020-03-25", endDate: "2030-03-24", reviewDate: "2027-03-25" });
+  await add("tenancies", { property: farm.id, tenant: "Old Tenant", tenancyType: "fbt", status: "ended", rent: 100, startDate: "2010-01-01", endDate: "2019-12-31" });
+  if (E.REGISTERS.cases) {
+    await add("cases", { title: "Gate broken", property: farm.id, tenancy: ten.id, opened: "2026-12-01", status: "new" });
+    await add("cases", { title: "Done one", property: farm.id, tenancy: ten.id, opened: "2026-11-01", status: "closed" });
+  }
+  d = await mapdata();
+  assert.deepEqual(d.basemaps.aerial, { url: "https://aerial.example.com/{z}/{x}/{y}.jpg", attribution: "Imagery: Example", maxZoom: 19, retina: false });
+  const p = d.properties.find((x) => x.id === farm.id);
+  assert.deepEqual(p.tenancies, [ten.id], "only live tenancies");
+  assert.equal(p.hectares, 40.47);
+  const s = d.tenancies[ten.id];
+  assert.equal(s.tenant, "D. Drawer");
+  assert.equal(s.rent, 1200000);
+  assert.equal(s.startDate, "2020-03-25");
+  assert.equal(s.endDate, "2030-03-24");
+  assert.equal(s.reviewDate, "2027-03-25");
+  assert.equal(s.propertyName, "Map Drawer Farm");
+  if (E.REGISTERS.cases) {
+    assert.equal(d.checks.cases, true);
+    assert.equal(p.openCases, 1);
+    assert.equal(s.openCases, 1);
+  } else {
+    assert.equal(p.openCases, null);
+  }
+});

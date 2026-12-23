@@ -427,11 +427,85 @@
     return { lat: (lat * 180) / Math.PI, lng: (Math.atan2(Y2, X2) * 180) / Math.PI };
   }
 
+  // ------------------------------------------------------------------------
+  // Drawing and measuring helpers
+  // ------------------------------------------------------------------------
+
+  // Douglas-Peucker on a flat list [x0, y0, x1, y1, ...] in pixels: keeps
+  // the corners that matter at this zoom and drops those within tol pixels
+  // of the line between their neighbours. Iterative (no recursion limit).
+  // A ring keeps at least its first, middle and last points so a small field
+  // never collapses to a line.
+  function simplify(flat, tol) {
+    var n = flat.length / 2;
+    if (n <= 4 || !(tol > 0)) return flat.slice();
+    var keep = new Uint8Array(n);
+    keep[0] = keep[n - 1] = keep[n >> 1] = 1;
+    var stack = [0, n >> 1, n >> 1, n - 1];
+    var t2 = tol * tol;
+    while (stack.length) {
+      var last = stack.pop(), first = stack.pop();
+      var ax = flat[first * 2], ay = flat[first * 2 + 1], bx = flat[last * 2], by = flat[last * 2 + 1];
+      var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy, worst = 0, at = -1;
+      for (var i = first + 1; i < last; i++) {
+        var px = flat[i * 2] - ax, py = flat[i * 2 + 1] - ay, d2;
+        if (len2 === 0) d2 = px * px + py * py;
+        else {
+          var c = (px * dy - py * dx);
+          d2 = (c * c) / len2;
+        }
+        if (d2 > worst) { worst = d2; at = i; }
+      }
+      if (at >= 0 && worst > t2) {
+        keep[at] = 1;
+        stack.push(first, at, at, last);
+      }
+    }
+    var out = [];
+    for (var k = 0; k < n; k++) if (keep[k]) out.push(flat[k * 2], flat[k * 2 + 1]);
+    return out;
+  }
+
+  // Great circle distance in metres (haversine, mean earth radius).
+  function metresBetween(a, b) {
+    var R = 6371008.8, rad = Math.PI / 180;
+    var dLat = (b[0] - a[0]) * rad, dLng = (b[1] - a[1]) * rad;
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a[0] * rad) * Math.cos(b[0] * rad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+  function pathMetres(pts, closed) {
+    var total = 0;
+    for (var i = 1; i < pts.length; i++) total += metresBetween(pts[i - 1], pts[i]);
+    if (closed && pts.length > 2) total += metresBetween(pts[pts.length - 1], pts[0]);
+    return total;
+  }
+
+  // Ground metres per screen pixel at a latitude and (fractional) zoom.
+  function metresPerPixel(lat, z) {
+    return (40075016.686 * Math.cos((lat * Math.PI) / 180)) / (TILE * Math.pow(2, z));
+  }
+
+  // The longest round length (1, 2 or 5 times a power of ten) in metres that
+  // fits in maxPx pixels, and its width on screen.
+  function niceScale(mpp, maxPx) {
+    var max = mpp * maxPx;
+    var p = Math.pow(10, Math.floor(Math.log10(max)));
+    var m = max / p >= 5 ? 5 : max / p >= 2 ? 2 : 1;
+    var metres = m * p;
+    return { metres: metres, px: metres / mpp, text: metres >= 1000 ? metres / 1000 + " km" : metres + " m" };
+  }
+
+  // A distance or area as the estate office writes them.
+  function distanceText(m) {
+    return m >= 1000 ? (m / 1000).toLocaleString("en-GB", { maximumFractionDigits: 2 }) + " km" : Math.round(m).toLocaleString("en-GB") + " m";
+  }
+
   var P = {
     TILE: TILE, lngToTileX: lngToTileX, latToTileY: latToTileY, tileXToLng: tileXToLng, tileYToLat: tileYToLat,
     pointInRings: pointInRings, ringHectares: ringHectares, ringsToGeometry: ringsToGeometry, bboxOf: bboxOf,
     applyH: applyH, invert3: invert3, solveAffine: solveAffine, solveHomography: solveHomography, solvePairs: solvePairs,
     residuals: residuals, fitPlan: fitPlan, cssMatrix: cssMatrix, bngToWgs84: bngToWgs84,
+    simplify: simplify, metresBetween: metresBetween, pathMetres: pathMetres, metresPerPixel: metresPerPixel, niceScale: niceScale, distanceText: distanceText,
   };
 
   // Under Node (tests) only the maths is wanted.
@@ -440,14 +514,27 @@
     return;
   }
 
+
   var A = window.EstateAdmin;
   var UI = window.EstateUI;
   var h = A.h;
   var SVG = "http://www.w3.org/2000/svg";
 
+  // The view may zoom past the tiles' own maximum; the last tiles are then
+  // scaled up, which is useful for tracing a plan closely.
   var MIN_Z = 10;
-  var MAX_Z = 18;
-  var TILE_URL = "https://tile.openstreetmap.org/";
+  var MAX_Z = 20;
+  var OSM = {
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    maxZoom: 19,
+    credit: function () {
+      return h("span", null, "\u00a9 ", h("a", { href: "https://www.openstreetmap.org/copyright", target: "_blank", rel: "noopener", text: "OpenStreetMap contributors" }));
+    },
+  };
+  // The muted base map: OSM tiles through a CSS filter (see map.css). The
+  // same filter is used when exporting a picture of the map.
+  var MUTED_FILTER = "grayscale(0.7) sepia(0.22) saturate(0.85) brightness(1.05) contrast(0.88)";
+  var REDUCED_MOTION = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ------------------------------------------------------------------------
   // Layers: what colours a pin
@@ -457,6 +544,8 @@
   var KIND_COLOURS = { dwelling: "#4C5F73", farm: "#8A6D35", land: "#5E7A52", commercial: "#6A4A65", sporting: "#8B4A43", other: "#6E6A64" };
   var KIND_LABELS = { dwelling: "Dwelling", farm: "Farm", land: "Land", commercial: "Commercial", sporting: "Sporting", other: "Other" };
 
+  // Each legend row's colour is also its category, so a legend row can hide
+  // the pins of that colour.
   var LAYERS = {
     occupancy: {
       label: "Occupancy",
@@ -514,28 +603,52 @@
   };
   // Distinct colours for holdings and grant agreements, in order of size.
   var PALETTE = ["#4C5F73", "#9A4A3E", "#6A4A65", "#B07A45", "#4F7A7A", "#8B4A63", "#4E6B51", "#6E5A48", "#B39A4E", "#4D5875", "#3F6A62", "#A0603F", "#5A4A3E", "#7F9460", "#5F7E99", "#7A5A85"];
-  var OUTLINE = "#616161";
+  var OUTLINE = "#8A857D";
+  var WOOD_DEFAULT = "#6F8A62";
   var HATCH = "url(#estate-map-hatch)";
 
-  // Each returns { fill, stroke } for a parcel; fill null draws outline only.
-  // keys is filled per page (tenancy and grant colours by size).
+  function woody(p) { return p.landUse === "woodland" || Boolean(p.management) || Boolean(p.compartment); }
+
+  // style(p, keys) gives { fill, stroke, dashed } (fill null draws the
+  // outline only); cat(p, keys) is the legend row a parcel belongs to, so a
+  // legend row can hide or pick out its parcels.
   var LAND_LAYERS = {
-    landuse: {
-      label: "Land use",
-      style: function (p) { var c = USE_COLOURS[p.landUse]; return c ? { fill: c, stroke: c } : { fill: null, stroke: OUTLINE }; },
-      text: function (p) { return p.name; },
-    },
     holdings: {
       label: "Holdings",
       style: function (p, keys) {
-        if (p.holding === "in-hand") return { fill: HATCH, stroke: "#616161" };
+        if (p.holding === "in-hand") return { fill: HATCH, stroke: "#6E6A64" };
         if (p.tenancy && keys.tenancy[p.tenancy]) return { fill: keys.tenancy[p.tenancy], stroke: keys.tenancy[p.tenancy], dashed: p.holding === "ended" };
         // A holding named on an imported plan but not yet linked to a
         // tenancy: the plan's colour, dashed until someone links it.
         if (p.holdingColour) return { fill: p.holdingColour, stroke: p.holdingColour, dashed: true };
         return { fill: null, stroke: OUTLINE };
       },
+      cat: function (p, keys) {
+        if (p.holding === "in-hand") return "in-hand";
+        if (p.tenancy && keys.tenancy[p.tenancy]) return "t:" + p.tenancy;
+        if (p.holdingColour) return "u:" + (p.holdingKey || p.holdingLabel || p.holdingColour);
+        return "none";
+      },
       text: function (p) { return p.holdingLabel || p.tenant || p.name; },
+      // Holdings span many fields: one label per holding.
+      onePerText: true,
+    },
+    landuse: {
+      label: "Land use",
+      style: function (p) { var c = USE_COLOURS[p.landUse]; return c ? { fill: c, stroke: c } : { fill: null, stroke: OUTLINE }; },
+      cat: function (p) { return p.landUse && USE_COLOURS[p.landUse] ? p.landUse : ""; },
+      text: function (p) { return p.name; },
+    },
+    woodland: {
+      label: "Woodland",
+      style: function (p) {
+        if (!woody(p)) return { fill: null, stroke: "#B5B0A7" };
+        var c = MGMT_COLOURS[p.management] || WOOD_DEFAULT;
+        return { fill: c, stroke: c };
+      },
+      cat: function (p) { return !woody(p) ? "open" : MGMT_COLOURS[p.management] ? p.management : "unrecorded"; },
+      // Compartment numbers, the way the forestry team refer to them.
+      text: function (p) { return p.compartment ? "Cpt " + p.compartment : p.landUse === "woodland" ? p.name : ""; },
     },
     grants: {
       label: "Grants",
@@ -543,24 +656,18 @@
         var g = (p.grants || [])[0];
         return g && keys.grant[g.id] ? { fill: keys.grant[g.id], stroke: keys.grant[g.id] } : { fill: null, stroke: OUTLINE };
       },
+      cat: function (p, keys) { var g = (p.grants || [])[0]; return g && keys.grant[g.id] ? "g:" + g.id : "none"; },
       text: function (p) { return p.name; },
     },
-    woodland: {
-      label: "Woodland",
-      style: function (p) {
-        if (p.landUse !== "woodland" && !p.management && !p.compartment) return { fill: null, stroke: "#9e9e9e" };
-        var c = MGMT_COLOURS[p.management] || "#6F8A62";
-        return { fill: c, stroke: c };
-      },
-      // Compartment numbers, the way the forestry team refer to them.
-      text: function (p) { return p.compartment ? "Cpt " + p.compartment : p.landUse === "woodland" ? p.name : ""; },
-      labelZoom: 13,
-    },
-    none: { label: "Hide land", style: function () { return null; }, text: function () { return ""; } },
+    none: { label: "Off", style: function () { return null; }, cat: function () { return ""; }, text: function () { return ""; } },
   };
 
   // Remembered between visits to the page in this tab.
-  var saved = { layer: "occupancy", land: "landuse", filter: "", kinds: null, z: null, lat: null, lng: null, select: null, focus: false, plans: {} };
+  var saved = {
+    layer: "occupancy", land: "holdings", filter: "", pins: true, plansOn: true, base: "muted",
+    hiddenLand: {}, hiddenPins: {}, legendOpen: null, layersOpen: null,
+    z: null, lat: null, lng: null, select: null, focus: false, plans: {},
+  };
   // Object URLs of plan images on the page, revoked when the map is drawn again.
   var planUrls = [];
 
@@ -568,101 +675,154 @@
     Object.keys(styles).forEach(function (k) { el.style[k] = styles[k]; });
     return el;
   }
+  function svgEl(name, attrs) {
+    var el = document.createElementNS(SVG, name);
+    Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, String(attrs[k])); });
+    return el;
+  }
+  // A small line icon for the map's buttons, from one or more SVG paths.
+  function icon(paths) {
+    var s = svgEl("svg", { viewBox: "0 0 20 20", width: 18, height: 18, "aria-hidden": "true", focusable: "false", class: "emap-icon" });
+    [].concat(paths).forEach(function (d) { s.appendChild(svgEl("path", { d: d })); });
+    return s;
+  }
+  var ICONS = {
+    plus: "M10 4v12M4 10h12",
+    minus: "M4 10h12",
+    fit: ["M3 7V3h4", "M13 3h4v4", "M17 13v4h-4", "M7 17H3v-4", "M7.5 7.5h5v5h-5z"],
+    ruler: ["M3 14 14 3l3 3L6 17z", "M6 11l1.5 1.5", "M8.5 8.5 10 10", "M11 6l1.5 1.5"],
+    area: ["M4 5l9-2 4 8-6 6-7-3z", "M4 5v0"],
+    full: ["M3 8V3h5", "M12 3h5v5", "M17 12v5h-5", "M8 17H3v-5"],
+    unfull: ["M8 3v5H3", "M17 8h-5V3", "M12 17v-5h5", "M3 12h5v5"],
+    picture: ["M3 4h14v12H3z", "M3 13l4-4 3 3 2-2 5 5", "M13 7.5a1 1 0 1 0 0 .01"],
+    print: ["M6 8V3h8v5", "M5 14H3V8h14v6h-2", "M6 11h8v6H6z"],
+    close: "M5 5l10 10M15 5 5 15",
+    search: ["M8.5 14a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11z", "M12.5 12.5 17 17"],
+    layers: ["M10 3 2.5 7 10 11l7.5-4z", "M2.5 10.5 10 14.5l7.5-4", "M2.5 14 10 18l7.5-4"],
+  };
+
+  function clampZ(z) { return Math.max(MIN_Z, Math.min(MAX_Z, z)); }
+  function ease(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
 
   // ------------------------------------------------------------------------
   // The map view
   // ------------------------------------------------------------------------
   //
-  // State is a zoom z (whole numbers only, so tiles stay sharp) and the
-  // centre in world pixels at that zoom (cx, cy). Everything on screen is
-  // placed relative to the top-left corner: world - (centre - size / 2).
-  // World pixels reach 67 million at zoom 18, beyond what CSS lays out
-  // precisely, so elements are positioned in screen pixels, never world ones.
+  // State is a zoom z, which may be fractional, and the centre in world
+  // pixels at that zoom (cx, cy). Everything on screen is placed relative to
+  // the top-left corner: world - (centre - size / 2). World pixels reach
+  // hundreds of millions at high zoom, beyond what CSS lays out precisely, so
+  // elements are positioned in screen pixels, never world ones.
+  //
+  // Drawing is batched into one animation frame. While the map moves (a
+  // drag, a fling, a wheel or pinch zoom, a fly-to) the land is not redrawn:
+  // the SVG group drawn when it settled is moved and scaled with a transform
+  // (strokes stay one pixel through vector-effect), tiles of the zoom it
+  // started at are scaled, and labels fade out. When it settles everything
+  // is drawn afresh at the new zoom with sharp tiles. Parcels are projected
+  // and simplified (Douglas-Peucker, half a pixel) once per whole zoom and
+  // kept, and only those near the view are drawn.
+  //
+  // Reusable: window.EstateMapView. new EstateMapView({ lat, lng, z }) gives
+  // a map with tiles, pins (setItems) and parcels; opts callbacks (layer,
+  // landLayer, landKeys, parcelShown, isShown, selected, onSelect, onHover,
+  // onMove ...) are all optional.
 
   function MapView(opts) {
     var self = this;
+    opts = opts || {};
     this.opts = opts;
-    this.z = opts.z;
+    this.z = clampZ(opts.z || 14);
     this.cx = lngToTileX(opts.lng, this.z) * TILE;
     this.cy = latToTileY(opts.lat, this.z) * TILE;
-    this.tiles = {}; // "z/x/y" -> img on screen
+    this.base = opts.base || "map";
+    this.aerial = opts.aerial || null;
+    this.tiles = {}; // "base|z/x/y" -> img
+    this.tileZ = null;
     this.items = []; // properties
-    this.editing = false;
-    this.frame = 0;
-
-    this.el = css(h("div", { class: "estate-map", tabindex: "0", role: "application", "aria-label": "Estate map. Arrow keys move, plus and minus zoom." }), {
-      position: "relative", overflow: "hidden", height: "70vh", minHeight: "380px", background: "#e9e5dc",
-      border: "1px solid #E7E3DD", borderRadius: "0", touchAction: "none", userSelect: "none", cursor: "grab", outlineOffset: "2px",
-    });
-    this.tileLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0" });
-    // Plan images, above the tiles and below everything else.
+    this.parcels = [];
     this.plans = [];
     this.align = null; // { plan, points: [{px, py, lat, lng}], pending: {px, py} or null }
-    this.planLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", overflow: "hidden", pointerEvents: "none" });
-    this.svg = document.createElementNS(SVG, "svg");
-    css(this.svg, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none", overflow: "visible" });
-    this.pinLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", pointerEvents: "none" });
-
-    // Land parcels, under the property boundaries. Not clickable itself: a
-    // click on the map is hit-tested against the parcels (see bindPointer).
-    this.parcels = [];
-    this.landSvg = document.createElementNS(SVG, "svg");
-    css(this.landSvg, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none", overflow: "visible" });
-    this.landSvg.appendChild(hatchDefs());
-    this.landGroup = document.createElementNS(SVG, "g");
-    this.landSvg.appendChild(this.landGroup);
-
-    // A parcel being drawn or reshaped, above the pins. Only the corner
-    // handles take the pointer.
-    this.mode = null; // null, "draw", "edit" or "align"
+    this.mode = null; // null, "draw", "edit", "align", "measure-line" or "measure-area"
     this.draft = null; // { rings: [[[lat, lng], ...]], ringsPerPolygon: [n] }
-    this.editSvg = document.createElementNS(SVG, "svg");
-    css(this.editSvg, { position: "absolute", left: "0", top: "0", width: "100%", height: "100%", pointerEvents: "none", overflow: "visible", zIndex: "2" });
+    this.measure = null; // { pts: [[lat, lng]], cursor: [lat, lng] or null, done }
+    this.editing = false;
+    this.hover = null;
+    this.emph = null; // function (parcel) -> bool, from a legend row under the pointer
+    this.frame = 0;
+    this.anim = null;
+    this.inertia = null;
+    this.wheel = null;
+    this.dragging = false;
+    this.holdUntil = 0;
+    this.vf = null; // where the land was last drawn: { z, ox, oy, w, h }
+    this.dirty = true;
+    this.labels = [];
+    this.w = 600;
+    this.h = 400;
 
-    var zoomIn = css(h("button", { type: "button", class: "secondary", "aria-label": "Zoom in", text: "+", onclick: function () { self.zoomBy(1); } }), { display: "block", width: "34px", padding: "4px 0", marginBottom: "4px" });
-    var zoomOut = css(h("button", { type: "button", class: "secondary", "aria-label": "Zoom out", text: "\u2212", onclick: function () { self.zoomBy(-1); } }), { display: "block", width: "34px", padding: "4px 0" });
-    var controls = css(h("div", null, zoomIn, zoomOut), { position: "absolute", left: "10px", top: "10px", zIndex: "3" });
+    this.el = h("div", { class: "estate-map emap-view", tabindex: "0", role: "application", "aria-label": opts.label || "Estate map. Arrow keys move, plus and minus zoom." });
+    this.tileLayer = h("div", { class: "emap-tiles" });
+    this.planLayer = h("div", { class: "emap-plans" });
 
-    var credit = css(h("div", { class: "small" }, "\u00a9 ", h("a", { href: "https://www.openstreetmap.org/copyright", target: "_blank", rel: "noopener", text: "OpenStreetMap contributors" })), {
-      position: "absolute", right: "0", bottom: "0", zIndex: "3", background: "rgba(255,255,255,0.85)", padding: "1px 6px", fontSize: "12px",
-    });
-    // The controls and credit must not start a drag.
-    [controls, credit].forEach(function (c) { c.addEventListener("pointerdown", function (e) { e.stopPropagation(); }); });
+    // Land parcels and property boundaries, in one group moved as a whole
+    // while the map moves. Not clickable itself: a click is hit-tested
+    // against the shapes (see bindPointer), so a shape never blocks a drag.
+    this.vecSvg = svgEl("svg", { class: "emap-svg emap-vectors" });
+    this.vecSvg.appendChild(hatchDefs());
+    this.vecGroup = svgEl("g", { class: "emap-vec" });
+    this.vecSvg.appendChild(this.vecGroup);
+    // The selected, hovered or picked-out shapes, drawn over the rest.
+    this.hiSvg = svgEl("svg", { class: "emap-svg emap-highlight" });
+    this.labelSvg = svgEl("svg", { class: "emap-svg emap-labels" });
+    this.pinLayer = h("div", { class: "emap-pins" });
+    // A parcel being drawn or reshaped, a plan's pins while aligning it, or
+    // a measurement. Only the handles take the pointer.
+    this.editSvg = svgEl("svg", { class: "emap-svg emap-edit" });
 
-    this.el.appendChild(this.tileLayer);
-    this.el.appendChild(this.planLayer);
-    this.el.appendChild(this.landSvg);
-    this.el.appendChild(this.svg);
-    this.el.appendChild(this.pinLayer);
-    this.el.appendChild(this.editSvg);
-    this.el.appendChild(controls);
-    this.el.appendChild(credit);
+    this.scaleBar = h("div", { class: "emap-scale", "aria-hidden": "true" }, h("span", { class: "emap-scale__text" }));
+    this.credit = h("div", { class: "emap-credit" });
+    var foot = h("div", { class: "emap-foot" }, this.scaleBar, this.credit);
+    foot.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+
+    [this.tileLayer, this.planLayer, this.vecSvg, this.hiSvg, this.labelSvg, this.pinLayer, this.editSvg, foot].forEach(function (x) { self.el.appendChild(x); });
+    if (opts.controls !== false) {
+      var zoom = h("div", { class: "emap-zoom" },
+        h("button", { type: "button", class: "emap-btn", "aria-label": "Zoom in", title: "Zoom in", onclick: function () { self.zoomBy(1); } }, icon(ICONS.plus)),
+        h("button", { type: "button", class: "emap-btn", "aria-label": "Zoom out", title: "Zoom out", onclick: function () { self.zoomBy(-1); } }, icon(ICONS.minus)));
+      zoom.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+      this.el.appendChild(zoom);
+    }
+    this.setBase(this.base);
     this.bindPointer();
     this.bindWheel();
     this.bindKeys();
-    if (window.ResizeObserver) new ResizeObserver(function () { self.redraw(); }).observe(this.el);
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () { self.measureSize(); self.dirty = true; self.redraw(); }).observe(this.el);
+    }
   }
 
-  MapView.prototype.size = function () {
-    return { w: this.el.clientWidth || 600, h: this.el.clientHeight || 400 };
+  // The size is read once per resize, never while drawing, so drawing
+  // never forces the browser to lay the page out.
+  MapView.prototype.measureSize = function () {
+    this.w = this.el.clientWidth || this.w;
+    this.h = this.el.clientHeight || this.h;
   };
+  MapView.prototype.size = function () { return { w: this.w, h: this.h }; };
 
   // Top-left corner of the view in world pixels.
   MapView.prototype.origin = function () {
-    var s = this.size();
-    return { x: this.cx - s.w / 2, y: this.cy - s.h / 2 };
+    return { x: this.cx - this.w / 2, y: this.cy - this.h / 2 };
   };
-
   MapView.prototype.toScreen = function (lat, lng) {
     var o = this.origin();
     return { x: lngToTileX(lng, this.z) * TILE - o.x, y: latToTileY(lat, this.z) * TILE - o.y };
   };
-
   MapView.prototype.toLatLng = function (sx, sy) {
     var o = this.origin();
     return { lat: tileYToLat((o.y + sy) / TILE, this.z), lng: tileXToLng((o.x + sx) / TILE, this.z) };
   };
-
   MapView.prototype.centre = function () {
     return { lat: tileYToLat(this.cy / TILE, this.z), lng: tileXToLng(this.cx / TILE, this.z), z: this.z };
   };
@@ -674,27 +834,78 @@
     this.cy = Math.max(0, Math.min(world, this.cy));
   };
 
+  // Zoom to nz keeping the point under (sx, sy) where it is. In world pixels
+  // a change of zoom multiplies everything by 2^dz. The anchor a = origin + s
+  // must land back at the same screen point s afterwards:
+  // a * k = cx' - w/2 + s, so cx' = a * k - s + w/2.
+  MapView.prototype.zoomAround = function (nz, sx, sy) {
+    nz = clampZ(nz);
+    if (sx === undefined) { sx = this.w / 2; sy = this.h / 2; }
+    var o = this.origin();
+    var k = Math.pow(2, nz - this.z);
+    this.cx = (o.x + sx) * k - sx + this.w / 2;
+    this.cy = (o.y + sy) * k - sy + this.h / 2;
+    this.z = nz;
+  };
+
+  MapView.prototype.isMoving = function () {
+    return Boolean(this.anim || this.inertia || this.wheel || this.dragging || performance.now() < this.holdUntil);
+  };
+  // Treat the map as moving for a moment longer (between wheel events), and
+  // draw once it has settled.
+  MapView.prototype.hold = function (ms) {
+    var self = this;
+    this.holdUntil = performance.now() + ms;
+    clearTimeout(this.holdTimer);
+    this.holdTimer = setTimeout(function () { self.redraw(); }, ms + 16);
+  };
+  MapView.prototype.stop = function () {
+    this.anim = null;
+    this.inertia = null;
+    this.wheel = null;
+  };
+
   MapView.prototype.setView = function (lat, lng, z) {
-    this.z = Math.max(MIN_Z, Math.min(MAX_Z, Math.round(z)));
+    this.stop();
+    this.z = clampZ(Math.round(z));
     this.cx = lngToTileX(lng, this.z) * TILE;
     this.cy = latToTileY(lat, this.z) * TILE;
     this.redraw();
   };
 
-  // Zoom by whole steps, keeping the point under (sx, sy) where it is.
-  // In world pixels a zoom step multiplies everything by 2^dz. The anchor
-  // a = origin + s must land back at the same screen point s afterwards:
-  // a * k = cx' - w/2 + s, so cx' = a * k - s + w/2.
+  // Animated zoom around a screen point, to a whole zoom so tiles are sharp.
   MapView.prototype.zoomBy = function (dz, sx, sy) {
-    var nz = Math.max(MIN_Z, Math.min(MAX_Z, this.z + dz));
-    if (nz === this.z) return;
-    var s = this.size();
-    if (sx === undefined) { sx = s.w / 2; sy = s.h / 2; }
-    var o = this.origin();
-    var k = Math.pow(2, nz - this.z);
-    this.cx = (o.x + sx) * k - sx + s.w / 2;
-    this.cy = (o.y + sy) * k - sy + s.h / 2;
-    this.z = nz;
+    var from = this.anim && this.anim.type === "zoom" ? this.anim.z1 : this.z;
+    var to = clampZ(Math.round(from + dz));
+    if (to === this.z && !this.anim) return;
+    this.zoomTo(to, sx, sy);
+  };
+  MapView.prototype.zoomTo = function (z1, sx, sy) {
+    this.inertia = null;
+    this.wheel = null;
+    if (sx === undefined) { sx = this.w / 2; sy = this.h / 2; }
+    this.anim = { type: "zoom", start: performance.now(), dur: REDUCED_MOTION ? 0 : 260, z0: this.z, z1: clampZ(z1), sx: sx, sy: sy };
+    this.redraw();
+  };
+
+  // Fly to a place: along the way the map zooms out enough to keep both
+  // ends in sight, then in, so a long move never feels like a jump.
+  // Positions are interpolated as fractions of the world (zoom 0 tiles).
+  MapView.prototype.flyTo = function (lat, lng, z1) {
+    this.inertia = null;
+    this.wheel = null;
+    z1 = clampZ(z1 === undefined ? this.z : z1);
+    var W0 = TILE * Math.pow(2, this.z);
+    var n0 = { x: this.cx / W0, y: this.cy / W0 };
+    var n1 = { x: lngToTileX(lng, 0), y: latToTileY(lat, 0) };
+    var distPx = Math.hypot(n1.x - n0.x, n1.y - n0.y) * W0;
+    var span = Math.max(1, Math.min(this.w, this.h));
+    var zFit = this.z - Math.log(Math.max(1, distPx / span)) / Math.LN2;
+    var zPeak = Math.min(this.z, z1, zFit);
+    var mid = (this.z + z1) / 2;
+    var dip = Math.max(0, mid - zPeak);
+    var dur = REDUCED_MOTION ? 0 : Math.min(1500, 420 + 90 * Math.abs(z1 - this.z) + 160 * dip);
+    this.anim = { type: "fly", start: performance.now(), dur: dur, z0: this.z, z1: z1, n0: n0, n1: n1, dip: dip };
     this.redraw();
   };
 
@@ -703,56 +914,237 @@
     this.cy -= dy;
     this.redraw();
   };
+  // A short eased pan, for the arrow keys.
+  MapView.prototype.panSmooth = function (dx, dy) {
+    var W = TILE * Math.pow(2, this.z);
+    var to = { x: this.cx - dx, y: this.cy - dy };
+    this.anim = { type: "fly", start: performance.now(), dur: REDUCED_MOTION ? 0 : 200, z0: this.z, z1: this.z, n0: { x: this.cx / W, y: this.cy / W }, n1: { x: to.x / W, y: to.y / W }, dip: 0 };
+    this.redraw();
+  };
 
-  // Several moves in one frame draw once.
+  MapView.prototype.stepAnim = function (now) {
+    var a = this.anim;
+    var t = a.dur ? Math.min(1, (now - a.start) / a.dur) : 1;
+    if (a.type === "zoom") {
+      this.zoomAround(a.z0 + (a.z1 - a.z0) * easeOut(t), a.sx, a.sy);
+    } else {
+      var u = ease(t);
+      this.z = clampZ(a.z0 + (a.z1 - a.z0) * u - a.dip * Math.sin(Math.PI * u));
+      var W = TILE * Math.pow(2, this.z);
+      this.cx = (a.n0.x + (a.n1.x - a.n0.x) * u) * W;
+      this.cy = (a.n0.y + (a.n1.y - a.n0.y) * u) * W;
+    }
+    if (t >= 1) { this.anim = null; return false; }
+    return true;
+  };
+
+  // A fling: the map keeps sliding at the speed it was let go, slowing
+  // smoothly to a stop.
+  MapView.prototype.stepInertia = function (now) {
+    var f = this.inertia;
+    var dt = Math.min(48, now - f.t);
+    f.t = now;
+    var decay = Math.exp(-dt / 260);
+    f.vx *= decay;
+    f.vy *= decay;
+    this.cx -= f.vx * dt;
+    this.cy -= f.vy * dt;
+    if (Math.abs(f.vx) + Math.abs(f.vy) < 0.02) { this.inertia = null; return false; }
+    return true;
+  };
+
+  // The wheel and trackpad set a target zoom; the map eases towards it
+  // around the pointer.
+  MapView.prototype.stepWheel = function (now) {
+    var w = this.wheel;
+    var dt = Math.min(48, now - w.t);
+    w.t = now;
+    var diff = w.target - this.z;
+    if (Math.abs(diff) < 0.002) {
+      this.zoomAround(w.target, w.sx, w.sy);
+      this.wheel = null;
+      return false;
+    }
+    this.zoomAround(this.z + diff * Math.min(1, dt / 70), w.sx, w.sy);
+    return true;
+  };
+
+  // Several changes in one frame draw once.
   MapView.prototype.redraw = function () {
     var self = this;
     if (this.frame) return;
-    this.frame = requestAnimationFrame(function () {
+    this.frame = requestAnimationFrame(function (now) {
       self.frame = 0;
+      var more = false;
+      if (self.anim) more = self.stepAnim(now) || more;
+      if (self.inertia) more = self.stepInertia(now) || more;
+      if (self.wheel) more = self.stepWheel(now) || more;
       self.draw();
+      if (more) self.redraw();
     });
+  };
+  // Something drawn on the map changed (a layer, a filter, the data): the
+  // land is drawn again at the next frame.
+  MapView.prototype.invalidate = function () {
+    this.dirty = true;
+    this.redraw();
   };
 
   MapView.prototype.draw = function () {
     this.clamp();
-    this.drawTiles();
+    var moving = this.isMoving();
+    this.el.classList.toggle("is-moving", moving);
+    this.drawTiles(moving);
     this.drawPlans();
-    this.drawParcels();
-    this.drawBoundaries();
+    var key = [this.z, this.cx, this.cy, this.w, this.h].join(",");
+    if (!moving) {
+      if (this.dirty || key !== this.drawnKey) {
+        this.drawVectors();
+        this.drawLabels();
+        this.drawnKey = key;
+        this.dirty = false;
+      }
+    } else if (this.dirty || !this.placeVectors()) {
+      this.drawVectors();
+      this.dirty = false;
+      this.drawnKey = null;
+    }
+    this.drawHighlight();
     this.drawPins();
     this.drawEdit();
-    if (this.opts.onMove) this.opts.onMove(this.centre());
+    this.drawScale();
+    if (!moving && this.opts.onMove && key !== this.movedKey) {
+      this.movedKey = key;
+      this.opts.onMove(this.centre());
+    }
   };
 
   // The diagonal hatch used for land in hand. A pattern needs an id in the
   // document; there is only ever one map on the page.
   function hatchDefs() {
-    var defs = document.createElementNS(SVG, "defs");
-    var pat = document.createElementNS(SVG, "pattern");
-    pat.setAttribute("id", "estate-map-hatch");
-    pat.setAttribute("patternUnits", "userSpaceOnUse");
-    pat.setAttribute("width", "8");
-    pat.setAttribute("height", "8");
-    pat.setAttribute("patternTransform", "rotate(45)");
-    var bg = document.createElementNS(SVG, "rect");
-    bg.setAttribute("width", "8");
-    bg.setAttribute("height", "8");
-    bg.setAttribute("fill", "#e0e0e0");
-    var line = document.createElementNS(SVG, "rect");
-    line.setAttribute("width", "3");
-    line.setAttribute("height", "8");
-    line.setAttribute("fill", "#616161");
-    pat.appendChild(bg);
-    pat.appendChild(line);
+    var defs = svgEl("defs");
+    var pat = svgEl("pattern", { id: "estate-map-hatch", patternUnits: "userSpaceOnUse", width: 7, height: 7, patternTransform: "rotate(45)" });
+    pat.appendChild(svgEl("rect", { width: 7, height: 7, fill: "#ECE8E1" }));
+    pat.appendChild(svgEl("rect", { width: 1.2, height: 7, fill: "#8A857D" }));
     defs.appendChild(pat);
     return defs;
   }
 
-  // The screen box of the view in lat/lng, to skip parcels off screen.
-  MapView.prototype.viewBox = function () {
-    var s = this.size();
-    var nw = this.toLatLng(0, 0), se = this.toLatLng(s.w, s.h);
+  // ---- Base map tiles -------------------------------------------------------
+
+  MapView.prototype.source = function () {
+    return this.base === "aerial" && this.aerial ? this.aerial : OSM;
+  };
+  MapView.prototype.setBase = function (base) {
+    if (base === "aerial" && !this.aerial) base = "muted";
+    this.base = base;
+    this.el.classList.toggle("is-muted", base === "muted");
+    this.el.classList.toggle("is-aerial", base === "aerial");
+    this.credit.textContent = "";
+    var src = this.source();
+    this.credit.appendChild(src === OSM ? OSM.credit() : h("span", { text: src.attribution }));
+    this.tileZ = null;
+    this.redraw();
+  };
+  MapView.prototype.tileUrl = function (z, x, y) {
+    var src = this.source();
+    var retina = window.devicePixelRatio > 1.4 && src.retina ? "@2x" : "";
+    return src.url.replace("{z}", z).replace("{x}", x).replace("{y}", y).replace("{r}", retina);
+  };
+
+  // Only the tiles that cover the view, plus a tile all round so a short
+  // drag doesn't show gaps. Tiles are placed with a transform (no layout).
+  // While moving, the tiles of the zoom it started at are scaled rather
+  // than fetching every zoom passed through. Tiles of an older zoom stay
+  // underneath until the new ones have loaded, so the map never flashes
+  // blank; then they are removed so the browser can drop them, and their
+  // requests are cancelled if still loading.
+  MapView.prototype.drawTiles = function (moving) {
+    var src = this.source();
+    var maxTz = Math.min(src.maxZoom || 19, 19);
+    var want = Math.min(maxTz, Math.round(this.z));
+    var tz = this.tileZ;
+    if (tz === null || !moving || this.base + "" !== this.tileBase) tz = want;
+    // Zooming out a long way on old tiles would need too many of them.
+    if (this.z - tz < -1.2 || this.z - tz > 2.5) tz = want;
+    this.tileZ = tz;
+    this.tileBase = this.base;
+    var o = this.origin();
+    var s = Math.pow(2, this.z - tz);
+    var size = TILE * s;
+    var n = Math.pow(2, tz);
+    var margin = moving ? 0 : 1;
+    var x0 = Math.max(0, Math.floor(o.x / size) - margin);
+    var x1 = Math.min(n - 1, Math.floor((o.x + this.w) / size) + margin);
+    var y0 = Math.max(0, Math.floor(o.y / size) - margin);
+    var y1 = Math.min(n - 1, Math.floor((o.y + this.h) / size) + margin);
+    var wanted = {};
+    var allLoaded = true;
+    var self = this;
+    for (var x = x0; x <= x1; x++) {
+      for (var y = y0; y <= y1; y++) {
+        var key = this.base + "|" + tz + "/" + x + "/" + y;
+        wanted[key] = true;
+        var img = this.tiles[key];
+        if (!img) {
+          img = document.createElement("img");
+          img.alt = "";
+          img.draggable = false;
+          img.decoding = "async";
+          // Send our origin as Referer, as the OSM tile policy asks.
+          img.referrerPolicy = "strict-origin-when-cross-origin";
+          img.className = "emap-tile";
+          img._z = tz;
+          img._x = x;
+          img._y = y;
+          img.onload = function () { this._ok = true; this.classList.add("is-loaded"); self.redraw(); };
+          img.onerror = function () { this._ok = true; this._failed = true; };
+          img.src = this.tileUrl(tz, x, y);
+          this.tileLayer.appendChild(img);
+          this.tiles[key] = img;
+        }
+        if (!img._ok) allLoaded = false;
+        this.placeTile(img, o, 2);
+      }
+    }
+    for (var k in this.tiles) {
+      if (wanted[k]) continue;
+      var t = this.tiles[k];
+      // Older tiles stay underneath while the new ones load, if near.
+      if (!allLoaded && t._ok && !t._failed && Math.abs(t._z - tz) <= 3 && this.tileOnScreen(t, o)) {
+        this.placeTile(t, o, 1);
+        continue;
+      }
+      t.removeAttribute("src");
+      t.remove();
+      delete this.tiles[k];
+    }
+  };
+  MapView.prototype.tileRect = function (img, o) {
+    var s = Math.pow(2, this.z - img._z);
+    return { x: img._x * TILE * s - o.x, y: img._y * TILE * s - o.y, s: s };
+  };
+  MapView.prototype.tileOnScreen = function (img, o) {
+    var r = this.tileRect(img, o), size = TILE * r.s;
+    return r.x < this.w && r.y < this.h && r.x + size > 0 && r.y + size > 0;
+  };
+  MapView.prototype.placeTile = function (img, o, layer) {
+    var r = this.tileRect(img, o);
+    // A hair over a tile's width hides the seams of scaled tiles.
+    var sc = r.s === 1 ? 1 : (TILE * r.s + 0.5) / TILE;
+    var tx = r.s === 1 ? Math.round(r.x) : r.x;
+    var ty = r.s === 1 ? Math.round(r.y) : r.y;
+    img.style.transform = "translate3d(" + tx + "px," + ty + "px,0) scale(" + sc + ")";
+    img.style.zIndex = String(layer);
+  };
+
+  // ---- Land and property boundaries ---------------------------------------
+
+  // The screen box of the view in lat/lng (south, west, north, east), with
+  // an extra margin in screen widths all round.
+  MapView.prototype.viewBox = function (margin) {
+    var m = margin || 0;
+    var nw = this.toLatLng(-this.w * m, -this.h * m), se = this.toLatLng(this.w * (1 + m), this.h * (1 + m));
     return [se.lat, nw.lng, nw.lat, se.lng];
   };
 
@@ -763,80 +1155,261 @@
   MapView.prototype.parcelShown = function (p) {
     return this.opts.parcelShown ? this.opts.parcelShown(p) : true;
   };
+  MapView.prototype.landLayer = function () {
+    return LAND_LAYERS[this.opts.landLayer ? this.opts.landLayer() : "landuse"] || LAND_LAYERS.none;
+  };
+  MapView.prototype.keys = function () {
+    return this.opts.landKeys ? this.opts.landKeys() : { tenancy: {}, grant: {} };
+  };
 
-  // Each parcel is one path (outer ring and holes, even-odd fill), filled at
-  // about a third opacity so the tiles show through. Names (or compartment
-  // numbers) are drawn at the centroid once zoomed in far enough to read.
-  MapView.prototype.drawParcels = function () {
-    var self = this;
-    var g = this.landGroup;
-    while (g.firstChild) g.removeChild(g.firstChild);
-    var key = this.opts.landLayer ? this.opts.landLayer() : "none";
-    var layer = LAND_LAYERS[key] || LAND_LAYERS.none;
-    var keys = this.opts.landKeys ? this.opts.landKeys() : { tenancy: {}, grant: {} };
-    var view = this.viewBox();
-    var selected = this.opts.selected();
-    var labels = [];
-    var editingId = this.mode === "edit" && this.draft ? this.draft.id : null;
-    this.parcels.forEach(function (p) {
-      if (!p.rings || !p.rings.length || !self.parcelShown(p) || p.id === editingId) return;
-      if (!p._bbox) p._bbox = bboxOf(p.rings);
-      if (!overlaps(p._bbox, view)) return;
-      var st = layer.style(p, keys);
-      if (!st) return;
-      var d = p.rings.map(function (ring) {
-        return "M" + ring.map(function (pt) {
-          var sc = self.toScreen(pt[0], pt[1]);
-          return sc.x.toFixed(1) + "," + sc.y.toFixed(1);
-        }).join("L") + "Z";
-      }).join("");
-      var path = document.createElementNS(SVG, "path");
-      path.setAttribute("d", d);
-      path.setAttribute("fill-rule", "evenodd");
-      path.setAttribute("fill", st.fill || "none");
-      path.setAttribute("fill-opacity", st.fill === HATCH ? "0.6" : selected === p.id ? "0.5" : "0.35");
-      path.setAttribute("stroke", selected === p.id ? "#111" : st.stroke);
-      path.setAttribute("stroke-width", selected === p.id ? "3" : "1.5");
-      if (st.dashed) path.setAttribute("stroke-dasharray", "6 4");
-      g.appendChild(path);
-      var text = layer.text(p);
-      if (text && p.centroid && self.z >= (layer.labelZoom || 15)) labels.push([p.centroid, text]);
+  // A shape's rings in world pixels at whole zoom zr, simplified to half a
+  // pixel there, kept on the shape (one entry per zoom used).
+  function projected(shape, rings, zr) {
+    var cache = shape._proj || (shape._proj = {});
+    if (cache[zr]) return cache[zr];
+    var out = rings.map(function (ring) {
+      var flat = [];
+      for (var i = 0; i < ring.length; i++) flat.push(lngToTileX(ring[i][1], zr) * TILE, latToTileY(ring[i][0], zr) * TILE);
+      return simplify(flat, 0.5);
     });
-    // Labels last, so no parcel covers another's name.
-    labels.forEach(function (l) {
-      var sc = self.toScreen(l[0][0], l[0][1]);
-      var t = document.createElementNS(SVG, "text");
-      t.setAttribute("x", sc.x.toFixed(1));
-      t.setAttribute("y", sc.y.toFixed(1));
-      t.setAttribute("text-anchor", "middle");
-      t.setAttribute("dominant-baseline", "middle");
-      t.setAttribute("font-size", "12");
-      t.setAttribute("font-weight", "600");
-      t.setAttribute("fill", "#111");
-      t.setAttribute("stroke", "#fff");
-      t.setAttribute("stroke-width", "3");
-      t.setAttribute("paint-order", "stroke");
-      t.textContent = l[1];
-      g.appendChild(t);
+    cache[zr] = out;
+    return out;
+  }
+
+  // Path data for projected rings at the current view.
+  MapView.prototype.pathData = function (shape, rings) {
+    var zr = Math.max(0, Math.min(22, Math.round(this.z)));
+    var k = Math.pow(2, this.z - zr);
+    var o = this.origin();
+    var d = "";
+    projected(shape, rings, zr).forEach(function (flat) {
+      if (flat.length < 6) return;
+      d += "M";
+      for (var i = 0; i < flat.length; i += 2) {
+        d += (i ? "L" : "") + (flat[i] * k - o.x).toFixed(1) + "," + (flat[i + 1] * k - o.y).toFixed(1);
+      }
+      d += "Z";
+    });
+    return d;
+  };
+
+  function bboxCached(p) {
+    if (!p._bbox) p._bbox = bboxOf(p.rings);
+    return p._bbox;
+  }
+
+  // The parcels drawn now, in the order drawn: those shown by the filter
+  // and the legend, with a boundary, near the view.
+  MapView.prototype.visibleParcels = function (margin) {
+    var self = this;
+    var layer = this.landLayer();
+    if (layer === LAND_LAYERS.none) return [];
+    var view = this.viewBox(margin);
+    var editingId = this.mode === "edit" && this.draft ? this.draft.id : null;
+    return this.parcels.filter(function (p) {
+      return p.rings && p.rings.length && p.id !== editingId && self.parcelShown(p) && overlaps(bboxCached(p), view);
     });
   };
+
+  MapView.prototype.drawVectors = function () {
+    var self = this;
+    var g = this.vecGroup;
+    var layer = this.landLayer();
+    var keys = this.keys();
+    var frag = document.createDocumentFragment();
+    // Half a screen of margin all round, so a drag shows land already drawn.
+    this.visibleParcels(0.5).forEach(function (p) {
+      var st = layer.style(p, keys);
+      if (!st) return;
+      var d = self.pathData(p, p.rings);
+      if (!d) return;
+      var path = svgEl("path", { d: d, class: "emap-parcel" + (st.dashed ? " is-dashed" : ""), fill: st.fill || "none", stroke: st.stroke });
+      if (st.fill === HATCH) path.setAttribute("fill-opacity", "0.85");
+      frag.appendChild(path);
+    });
+    var pinLayer = this.pinColours();
+    var view = this.viewBox(0.5);
+    this.items.forEach(function (p) {
+      if (!p.boundary || !p.boundary.length || !self.visible(p)) return;
+      if (!p._bbox) p._bbox = bboxOf([p.boundary]);
+      if (!overlaps(p._bbox, view)) return;
+      var colour = pinLayer ? pinLayer.colour(p) : GREY;
+      frag.appendChild(svgEl("path", { d: self.pathData(p, [p.boundary]), class: "emap-boundary", fill: colour, stroke: colour }));
+    });
+    while (g.firstChild) g.removeChild(g.firstChild);
+    g.appendChild(frag);
+    g.removeAttribute("transform");
+    var o = this.origin();
+    this.vf = { z: this.z, ox: o.x, oy: o.y };
+  };
+
+  // While moving: shift and scale the land drawn when the map last settled.
+  // False when that drawing no longer covers the view well enough.
+  MapView.prototype.placeVectors = function () {
+    var vf = this.vf;
+    if (!vf) return false;
+    var k = Math.pow(2, this.z - vf.z);
+    if (k < 0.6 || k > 2.5) return false;
+    var o = this.origin();
+    var tx = vf.ox * k - o.x, ty = vf.oy * k - o.y;
+    // The drawing reaches half a screen beyond the view it was drawn for.
+    if (tx > this.w * 0.5 * k || ty > this.h * 0.5 * k || tx + this.w * 1.5 * k < this.w || ty + this.h * 1.5 * k < this.h) return false;
+    this.vecGroup.setAttribute("transform", "translate(" + tx.toFixed(2) + " " + ty.toFixed(2) + ") scale(" + k.toFixed(5) + ")");
+    return true;
+  };
+
+  MapView.prototype.selectedItem = function () {
+    var id = this.opts.selected ? this.opts.selected() : null;
+    if (!id) return null;
+    for (var i = 0; i < this.parcels.length; i++) if (this.parcels[i].id === id) return this.parcels[i];
+    for (var j = 0; j < this.items.length; j++) if (this.items[j].id === id) return this.items[j];
+    return null;
+  };
+
+  // The selected shape gets a fine dark outline over everything else, which
+  // dims slightly; a shape under the pointer a lighter one; the parcels of a
+  // legend row under the pointer are picked out.
+  MapView.prototype.drawHighlight = function () {
+    var self = this;
+    var svg = this.hiSvg;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    var sel = this.selectedItem();
+    var layer = this.landLayer();
+    var keys = this.keys();
+    var dim = false;
+    function shape(p, cls) {
+      var rings = p.rings ? p.rings : p.boundary && p.boundary.length ? [p.boundary] : null;
+      if (!rings || !rings.length) return;
+      var st = p.rings ? layer.style(p, keys) : null;
+      var fill = st && st.fill ? st.fill : p.rings ? "none" : (self.pinColours() ? self.pinColours().colour(p) : GREY);
+      svg.appendChild(svgEl("path", { d: self.pathData(p, rings), class: cls, fill: fill }));
+    }
+    if (this.emph) {
+      dim = true;
+      this.visibleParcels(0).forEach(function (p) { if (self.emph(p)) shape(p, "emap-emph"); });
+    }
+    if (sel && (!sel.rings || (self.parcelShown(sel) && layer !== LAND_LAYERS.none))) {
+      dim = true;
+      shape(sel, "emap-selected");
+    }
+    if (this.hover && this.hover !== sel) shape(this.hover, "emap-hover");
+    this.vecGroup.classList.toggle("is-dim", dim);
+  };
+
+  // ---- Labels ----------------------------------------------------------------
+  //
+  // Drawn only when the map has settled. Each candidate has a priority (big
+  // parcels first, then pins); a label is placed only where it does not
+  // overlap one already placed, and a parcel's name only once the parcel is
+  // wide enough on screen to hold it, so labels arrive as you zoom in.
+
+  var LABEL_FONT = 11;
+  function textWidth(t) { return t.length * LABEL_FONT * 0.56 + 6; }
+
+  MapView.prototype.drawLabels = function () {
+    var self = this;
+    var svg = this.labelSvg;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    this.labels = [];
+    var layer = this.landLayer();
+    var cands = [];
+    var byText = {};
+    this.visibleParcels(0).forEach(function (p) {
+      var text = layer.text(p);
+      if (!text || !p.centroid) return;
+      var b = bboxCached(p);
+      var nw = self.toScreen(b[2], b[1]), se = self.toScreen(b[0], b[3]);
+      var wpx = se.x - nw.x, hpx = se.y - nw.y;
+      var tw = textWidth(text);
+      if (wpx < tw * 0.8 || hpx < 14) return;
+      var c = self.toScreen(p.centroid[0], p.centroid[1]);
+      if (c.x < 0 || c.y < 0 || c.x > self.w || c.y > self.h) return;
+      var cand = { x: c.x, y: c.y, text: text, w: tw, pri: p.hectares || 0, anchor: "middle" };
+      // One label per holding: the biggest of its parcels in view.
+      if (layer.onePerText) {
+        if (byText[text] && byText[text].pri >= cand.pri) return;
+        byText[text] = cand;
+      }
+      cands.push(cand);
+    });
+    if (layer.onePerText) cands = Object.keys(byText).map(function (k) { return byText[k]; });
+    // Property names beside their pins once close in.
+    if (this.z >= 16 && this.pinsOn()) {
+      this.items.forEach(function (p) {
+        if (p.lat === null || !self.visible(p)) return;
+        var c = self.toScreen(p.lat, p.lng);
+        if (c.x < 0 || c.y < 0 || c.x > self.w || c.y > self.h) return;
+        var tw = textWidth(p.name);
+        cands.push({ x: c.x + 10, y: c.y, text: p.name, w: tw, pri: 1e6, anchor: "start" });
+      });
+    }
+    cands.sort(function (a, b) { return b.pri - a.pri; });
+    var placed = [];
+    // Pins themselves are obstacles for labels.
+    this.items.forEach(function (p) {
+      if (p._shown) placed.push({ x0: p._sx - 7, y0: p._sy - 7, x1: p._sx + 7, y1: p._sy + 7 });
+    });
+    cands.forEach(function (c) {
+      var x0 = c.anchor === "middle" ? c.x - c.w / 2 : c.x, y0 = c.y - 8;
+      var box = { x0: x0 - 2, y0: y0 - 2, x1: x0 + c.w + 2, y1: y0 + 18 };
+      for (var i = 0; i < placed.length; i++) {
+        var q = placed[i];
+        if (box.x0 < q.x1 && box.x1 > q.x0 && box.y0 < q.y1 && box.y1 > q.y0) return;
+      }
+      placed.push(box);
+      var t = svgEl("text", { x: c.x.toFixed(1), y: c.y.toFixed(1), "text-anchor": c.anchor, "dominant-baseline": "central", class: "emap-label" + (c.anchor === "start" ? " is-pin" : "") });
+      t.textContent = c.text;
+      svg.appendChild(t);
+      self.labels.push(c);
+    });
+  };
+
+  // ---- Hit testing -------------------------------------------------------------
 
   // The smallest shown parcel under a screen point, or null.
   MapView.prototype.parcelAt = function (sx, sy) {
     var self = this;
     var pos = this.toLatLng(sx, sy);
-    var key = this.opts.landLayer ? this.opts.landLayer() : "none";
-    if (key === "none") return null;
+    if (this.landLayer() === LAND_LAYERS.none) return null;
     var hits = this.parcels.filter(function (p) {
       if (!p.rings || !p.rings.length || !self.parcelShown(p)) return false;
-      if (!p._bbox) p._bbox = bboxOf(p.rings);
-      var b = p._bbox;
+      var b = bboxCached(p);
       if (pos.lat < b[0] || pos.lat > b[2] || pos.lng < b[1] || pos.lng > b[3]) return false;
       return pointInRings(pos.lat, pos.lng, p.rings);
     });
     hits.sort(function (a, b) { return (a.hectares || 0) - (b.hectares || 0); });
     return hits[0] || null;
   };
+  // A property whose boundary is under a screen point, or null.
+  MapView.prototype.boundaryAt = function (sx, sy) {
+    var self = this;
+    var pos = this.toLatLng(sx, sy);
+    for (var i = 0; i < this.items.length; i++) {
+      var p = this.items[i];
+      if (!p.boundary || !p.boundary.length || !self.visible(p)) continue;
+      if (!p._bbox) p._bbox = bboxOf([p.boundary]);
+      var b = p._bbox;
+      if (pos.lat < b[0] || pos.lat > b[2] || pos.lng < b[1] || pos.lng > b[3]) continue;
+      if (pointInRings(pos.lat, pos.lng, [p.boundary])) return p;
+    }
+    return null;
+  };
+  MapView.prototype.shapeAt = function (sx, sy) {
+    return this.boundaryAt(sx, sy) || this.parcelAt(sx, sy);
+  };
+
+  MapView.prototype.setHover = function (item, sx, sy) {
+    if (this.opts.onHover) this.opts.onHover(item, sx, sy);
+    if (item === this.hover) return;
+    this.hover = item;
+    this.drawHighlight();
+  };
+  MapView.prototype.setEmphasis = function (fn) {
+    this.emph = fn;
+    this.drawHighlight();
+  };
+
+  // ---- Drawing, reshaping and measuring --------------------------------------
 
   // The shape being drawn or reshaped, with a handle on each corner. While
   // reshaping, a smaller handle on each edge adds a corner when dragged.
@@ -845,28 +1418,17 @@
     var svg = this.editSvg;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     if (this.mode === "align") return this.drawAlign();
+    if (this.mode === "measure-line" || this.mode === "measure-area") return this.drawMeasure();
     if (!this.mode || !this.draft) return;
     this.draft.rings.forEach(function (ring, ri) {
       var pts = ring.map(function (pt) { return self.toScreen(pt[0], pt[1]); });
       if (pts.length >= 2) {
-        var shape = document.createElementNS(SVG, self.mode === "draw" ? "polyline" : "polygon");
-        shape.setAttribute("points", pts.map(function (q) { return q.x.toFixed(1) + "," + q.y.toFixed(1); }).join(" "));
-        shape.setAttribute("fill", self.mode === "draw" ? "none" : "#D9C98F");
-        shape.setAttribute("fill-opacity", "0.3");
-        shape.setAttribute("stroke", "#111");
-        shape.setAttribute("stroke-width", "2");
-        shape.setAttribute("stroke-dasharray", "6 3");
-        svg.appendChild(shape);
+        svg.appendChild(svgEl(self.mode === "draw" ? "polyline" : "polygon", {
+          points: pts.map(function (q) { return q.x.toFixed(1) + "," + q.y.toFixed(1); }).join(" "),
+          class: "emap-draft" + (self.mode === "draw" ? " is-open" : ""),
+        }));
         if (self.mode === "draw" && pts.length >= 3) {
-          var closing = document.createElementNS(SVG, "line");
-          closing.setAttribute("x1", pts[pts.length - 1].x);
-          closing.setAttribute("y1", pts[pts.length - 1].y);
-          closing.setAttribute("x2", pts[0].x);
-          closing.setAttribute("y2", pts[0].y);
-          closing.setAttribute("stroke", "#111");
-          closing.setAttribute("stroke-opacity", "0.4");
-          closing.setAttribute("stroke-dasharray", "2 4");
-          svg.appendChild(closing);
+          svg.appendChild(svgEl("line", { x1: pts[pts.length - 1].x, y1: pts[pts.length - 1].y, x2: pts[0].x, y2: pts[0].y, class: "emap-draft-close" }));
         }
       }
       if (self.mode === "edit") {
@@ -875,7 +1437,7 @@
           svg.appendChild(self.handle((q.x + next.x) / 2, (q.y + next.y) / 2, 4, ri, i + 1, true));
         });
       }
-      pts.forEach(function (q, i) { svg.appendChild(self.handle(q.x, q.y, 6, ri, i, false)); });
+      pts.forEach(function (q, i) { svg.appendChild(self.handle(q.x, q.y, 5.5, ri, i, false)); });
     });
   };
 
@@ -884,14 +1446,7 @@
   // Clicking the first corner while drawing closes the shape.
   MapView.prototype.handle = function (x, y, r, ri, index, isMid) {
     var self = this;
-    var c = document.createElementNS(SVG, "circle");
-    c.setAttribute("cx", x.toFixed(1));
-    c.setAttribute("cy", y.toFixed(1));
-    c.setAttribute("r", String(r));
-    c.setAttribute("fill", isMid ? "rgba(255,255,255,0.7)" : "#fff");
-    c.setAttribute("stroke", "#111");
-    c.setAttribute("stroke-width", "2");
-    c.style.pointerEvents = "auto";
+    var c = svgEl("circle", { cx: x.toFixed(1), cy: y.toFixed(1), r: r, class: "emap-handle" + (isMid ? " is-mid" : "") });
     c.style.cursor = this.mode === "edit" ? "move" : "pointer";
     c.addEventListener("click", function (e) { e.stopPropagation(); });
     c.addEventListener("dblclick", function (e) {
@@ -912,9 +1467,7 @@
         return;
       }
       var i = index;
-      if (isMid) {
-        ring.splice(i, 0, ring[i - 1].slice());
-      }
+      if (isMid) ring.splice(i, 0, ring[i - 1].slice());
       c.setPointerCapture(e.pointerId);
       var rect = self.el.getBoundingClientRect();
       function move(ev) {
@@ -934,6 +1487,60 @@
       c.addEventListener("pointercancel", up);
     });
     return c;
+  };
+
+  // Measuring: a line (distance) or a shape (area), with the next segment
+  // following the pointer until it is finished.
+  MapView.prototype.startMeasure = function (kind) {
+    this.mode = kind === "area" ? "measure-area" : "measure-line";
+    this.measure = { pts: [], cursor: null, done: false };
+    this.el.classList.add("is-crosshair");
+    this.redraw();
+    this.measureChanged();
+  };
+  MapView.prototype.endMeasure = function () {
+    if (this.mode === "measure-line" || this.mode === "measure-area") this.mode = null;
+    this.measure = null;
+    this.el.classList.remove("is-crosshair");
+    this.redraw();
+    this.measureChanged();
+  };
+  MapView.prototype.measureChanged = function () {
+    if (this.opts.onMeasure) this.opts.onMeasure(this.measureResult());
+  };
+  // { kind, metres, hectares, points } for what has been measured so far.
+  MapView.prototype.measureResult = function () {
+    var m = this.measure;
+    if (!m) return null;
+    var pts = m.pts.slice();
+    if (!m.done && m.cursor && pts.length) pts.push(m.cursor);
+    var area = this.mode === "measure-area";
+    return {
+      kind: area ? "area" : "line",
+      points: m.pts.length,
+      done: m.done,
+      metres: pathMetres(pts, area),
+      hectares: area && pts.length >= 3 ? ringHectares(pts) : 0,
+    };
+  };
+  MapView.prototype.drawMeasure = function () {
+    var self = this;
+    var m = this.measure;
+    if (!m) return;
+    var pts = m.pts.slice();
+    if (!m.done && m.cursor && pts.length) pts.push(m.cursor);
+    var sc = pts.map(function (p) { return self.toScreen(p[0], p[1]); });
+    var area = this.mode === "measure-area";
+    if (sc.length >= 2) {
+      this.editSvg.appendChild(svgEl(area && sc.length >= 3 ? "polygon" : "polyline", {
+        points: sc.map(function (q) { return q.x.toFixed(1) + "," + q.y.toFixed(1); }).join(" "),
+        class: "emap-mline" + (area ? " is-area" : ""),
+      }));
+    }
+    m.pts.forEach(function (p) {
+      var q = self.toScreen(p[0], p[1]);
+      self.editSvg.appendChild(svgEl("circle", { cx: q.x.toFixed(1), cy: q.y.toFixed(1), r: 3.5, class: "emap-mline-pt" }));
+    });
   };
 
   // ---- Plan overlays ----------------------------------------------------------
@@ -959,10 +1566,8 @@
     img.alt = "";
     img.draggable = false;
     img.decoding = "async";
-    css(img, {
-      position: "absolute", left: "0", top: "0", width: plan.imageWidth + "px", height: plan.imageHeight + "px",
-      maxWidth: "none", maxHeight: "none", transformOrigin: "0 0", pointerEvents: "none", display: "none",
-    });
+    img.className = "emap-plan";
+    css(img, { width: plan.imageWidth + "px", height: plan.imageHeight + "px", display: "none" });
     img.src = url;
     if (plan._img) plan._img.remove();
     plan._img = img;
@@ -970,24 +1575,21 @@
     this.redraw();
   };
 
+  MapView.prototype.plansOn = function () { return this.opts.plansOn ? this.opts.plansOn() : true; };
+
   MapView.prototype.drawPlans = function () {
     var self = this;
+    var on = this.plansOn();
     this.plans.forEach(function (plan) {
       var img = plan._img;
       if (!img) return;
-      var M = plan.shown ? self.planMatrix(plan) : null;
+      var M = plan.shown && (on || (self.align && self.align.plan === plan)) ? self.planMatrix(plan) : null;
       if (!M) { img.style.display = "none"; return; }
       img.style.display = "block";
       img.style.opacity = String(plan.opacity);
       img.style.transform = cssMatrix(M);
     });
   };
-
-  function svgEl(name, attrs) {
-    var el = document.createElementNS(SVG, name);
-    Object.keys(attrs).forEach(function (k) { el.setAttribute(k, String(attrs[k])); });
-    return el;
-  }
 
   // Aligning: each pin is a pair. The square is the pin's spot on the plan
   // where the current fit puts it; the numbered circle is where it was
@@ -1002,23 +1604,21 @@
     a.points.forEach(function (p, i) {
       var m = self.toScreen(p.lat, p.lng);
       var q = M ? applyH(M, p.px, p.py) : m;
-      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: q.y.toFixed(1), x2: m.x.toFixed(1), y2: m.y.toFixed(1), stroke: "#9A4A3E", "stroke-width": 2 }));
-      svg.appendChild(svgEl("rect", { x: (q.x - 4).toFixed(1), y: (q.y - 4).toFixed(1), width: 8, height: 8, fill: "#fff", stroke: "#9A4A3E", "stroke-width": 2 }));
-      var c = svgEl("circle", { cx: m.x.toFixed(1), cy: m.y.toFixed(1), r: 9, fill: "#111", stroke: "#fff", "stroke-width": 2 });
-      c.style.pointerEvents = "auto";
+      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: q.y.toFixed(1), x2: m.x.toFixed(1), y2: m.y.toFixed(1), class: "emap-align-line" }));
+      svg.appendChild(svgEl("rect", { x: (q.x - 4).toFixed(1), y: (q.y - 4).toFixed(1), width: 8, height: 8, class: "emap-align-spot" }));
+      var c = svgEl("circle", { cx: m.x.toFixed(1), cy: m.y.toFixed(1), r: 10, class: "emap-align-pin" });
       c.style.cursor = "move";
-      var label = svgEl("text", { x: m.x.toFixed(1), y: m.y.toFixed(1), "text-anchor": "middle", "dominant-baseline": "central", "font-size": 11, "font-weight": 700, fill: "#fff" });
+      var label = svgEl("text", { x: m.x.toFixed(1), y: m.y.toFixed(1), "text-anchor": "middle", "dominant-baseline": "central", class: "emap-align-num" });
       label.textContent = String(i + 1);
-      label.style.pointerEvents = "none";
       self.bindAlignHandle(c, label, p);
       svg.appendChild(c);
       svg.appendChild(label);
     });
     if (a.pending && M) {
       var q = applyH(M, a.pending.px, a.pending.py);
-      svg.appendChild(svgEl("circle", { cx: q.x.toFixed(1), cy: q.y.toFixed(1), r: 10, fill: "none", stroke: "#9A4A3E", "stroke-width": 2, "stroke-dasharray": "3 2" }));
-      svg.appendChild(svgEl("line", { x1: (q.x - 14).toFixed(1), y1: q.y.toFixed(1), x2: (q.x + 14).toFixed(1), y2: q.y.toFixed(1), stroke: "#9A4A3E", "stroke-width": 1.5 }));
-      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: (q.y - 14).toFixed(1), x2: q.x.toFixed(1), y2: (q.y + 14).toFixed(1), stroke: "#9A4A3E", "stroke-width": 1.5 }));
+      svg.appendChild(svgEl("circle", { cx: q.x.toFixed(1), cy: q.y.toFixed(1), r: 10, class: "emap-align-pending" }));
+      svg.appendChild(svgEl("line", { x1: (q.x - 14).toFixed(1), y1: q.y.toFixed(1), x2: (q.x + 14).toFixed(1), y2: q.y.toFixed(1), class: "emap-align-line" }));
+      svg.appendChild(svgEl("line", { x1: q.x.toFixed(1), y1: (q.y - 14).toFixed(1), x2: q.x.toFixed(1), y2: (q.y + 14).toFixed(1), class: "emap-align-line" }));
     }
   };
 
@@ -1066,132 +1666,77 @@
     });
   };
 
-  // Only the tiles that cover the view, plus one tile all round so a short
-  // drag doesn't show gaps. Tiles already on screen are kept; any no longer
-  // wanted (off screen or another zoom) are removed so the browser can drop
-  // them, and their requests are cancelled if still loading.
-  MapView.prototype.drawTiles = function () {
-    var s = this.size();
-    var o = this.origin();
-    var n = Math.pow(2, this.z);
-    var x0 = Math.max(0, Math.floor(o.x / TILE) - 1);
-    var x1 = Math.min(n - 1, Math.floor((o.x + s.w) / TILE) + 1);
-    var y0 = Math.max(0, Math.floor(o.y / TILE) - 1);
-    var y1 = Math.min(n - 1, Math.floor((o.y + s.h) / TILE) + 1);
-    var wanted = {};
-    for (var x = x0; x <= x1; x++) {
-      for (var y = y0; y <= y1; y++) {
-        var key = this.z + "/" + x + "/" + y;
-        wanted[key] = true;
-        var img = this.tiles[key];
-        if (!img) {
-          img = document.createElement("img");
-          img.alt = "";
-          img.draggable = false;
-          img.decoding = "async";
-          // Send our origin as Referer, as the OSM tile policy asks.
-          img.referrerPolicy = "strict-origin-when-cross-origin";
-          css(img, { position: "absolute", width: TILE + "px", height: TILE + "px", maxWidth: "none", pointerEvents: "none" });
-          img.src = TILE_URL + key + ".png";
-          this.tileLayer.appendChild(img);
-          this.tiles[key] = img;
-        }
-        img.style.left = Math.round(x * TILE - o.x) + "px";
-        img.style.top = Math.round(y * TILE - o.y) + "px";
-      }
-    }
-    for (var k in this.tiles) {
-      if (!wanted[k]) {
-        this.tiles[k].removeAttribute("src");
-        this.tiles[k].remove();
-        delete this.tiles[k];
-      }
-    }
-  };
+  // ---- Pins ----------------------------------------------------------------------
 
   MapView.prototype.visible = function (p) {
     return this.opts.isShown ? this.opts.isShown(p) : true;
   };
-
-  // Boundaries are reprojected on every draw: cheap for a few dozen fields.
-  MapView.prototype.drawBoundaries = function () {
-    var self = this;
-    var layer = LAYERS[this.opts.layer()];
-    while (this.svg.firstChild) this.svg.removeChild(this.svg.firstChild);
-    this.items.forEach(function (p) {
-      if (!p.boundary || !p.boundary.length || !self.visible(p)) return;
-      var colour = layer.colour(p);
-      var poly = document.createElementNS(SVG, "polygon");
-      poly.setAttribute("points", p.boundary.map(function (pt) {
-        var s = self.toScreen(pt[0], pt[1]);
-        return s.x.toFixed(1) + "," + s.y.toFixed(1);
-      }).join(" "));
-      poly.setAttribute("fill", colour);
-      poly.setAttribute("fill-opacity", self.opts.selected() === p.id ? "0.35" : "0.18");
-      poly.setAttribute("stroke", colour);
-      poly.setAttribute("stroke-width", self.opts.selected() === p.id ? "3" : "2");
-      poly.style.pointerEvents = "visiblePainted";
-      poly.style.cursor = "pointer";
-      var t = document.createElementNS(SVG, "title");
-      t.textContent = p.name;
-      poly.appendChild(t);
-      poly.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
-      poly.addEventListener("click", function (e) { e.stopPropagation(); self.opts.onSelect(p); });
-      self.svg.appendChild(poly);
-    });
+  MapView.prototype.pinsOn = function () {
+    return this.opts.pinsOn ? this.opts.pinsOn() : true;
+  };
+  MapView.prototype.pinColours = function () {
+    return LAYERS[this.opts.layer ? this.opts.layer() : "occupancy"] || LAYERS.occupancy;
   };
 
   MapView.prototype.drawPins = function () {
     var self = this;
-    var layer = LAYERS[this.opts.layer()];
-    var s = this.size();
+    var layer = this.pinColours();
+    var on = this.pinsOn();
+    var sel = this.opts.selected ? this.opts.selected() : null;
     this.items.forEach(function (p) {
       var pin = p._pin;
-      if (p.lat === null || p.lng === null || !self.visible(p)) {
+      p._shown = false;
+      if (!on || p.lat === null || p.lng === null || !self.visible(p)) {
         if (pin) pin.style.display = "none";
         return;
       }
       if (!pin) pin = p._pin = self.makePin(p);
       var pt = p._drag || self.toScreen(p.lat, p.lng);
       // Off screen pins are hidden rather than laid out far away.
-      if (pt.x < -20 || pt.y < -20 || pt.x > s.w + 20 || pt.y > s.h + 20) {
+      if (pt.x < -20 || pt.y < -20 || pt.x > self.w + 20 || pt.y > self.h + 20) {
         pin.style.display = "none";
         return;
       }
+      p._shown = true;
+      p._sx = pt.x;
+      p._sy = pt.y;
       var colour = layer.colour(p);
-      var selected = self.opts.selected() === p.id;
-      css(pin, {
-        display: "block",
-        left: pt.x + "px",
-        top: pt.y + "px",
+      if (pin._colour !== colour || pin._approx !== p.locationApprox) {
+        pin._colour = colour;
+        pin._approx = p.locationApprox;
         // Approximate positions (from a postcode) are hollow and dashed.
-        background: p.locationApprox ? "rgba(255,255,255,0.7)" : colour,
-        border: p.locationApprox ? "3px dashed " + colour : "2px solid #fff",
-        boxShadow: selected ? "0 0 0 3px #111" : "0 1px 3px rgba(0,0,0,0.5)",
-        zIndex: selected ? "2" : "1",
-        cursor: self.editing ? "move" : "pointer",
-      });
+        pin.style.background = p.locationApprox ? "rgba(253,252,250,0.85)" : colour;
+        pin.style.borderColor = p.locationApprox ? colour : "";
+        pin.classList.toggle("is-approx", Boolean(p.locationApprox));
+      }
+      pin.classList.toggle("is-selected", sel === p.id);
+      pin.classList.toggle("is-editing", self.editing);
+      pin.style.display = "block";
+      pin.style.transform = "translate3d(" + pt.x.toFixed(1) + "px," + pt.y.toFixed(1) + "px,0)";
     });
   };
 
   MapView.prototype.makePin = function (p) {
     var self = this;
-    var pin = css(h("div", { role: "button", tabindex: "0", title: p.name, "aria-label": p.name }), {
-      position: "absolute", width: "18px", height: "18px", borderRadius: "50%", boxSizing: "border-box",
-      transform: "translate(-50%, -50%)", pointerEvents: "auto", touchAction: "none",
-    });
+    var pin = h("div", { class: "emap-pin", role: "button", tabindex: "0", "aria-label": p.name });
     pin.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (!pin._moved) self.opts.onSelect(p);
+      if (!pin._moved && self.opts.onSelect) self.opts.onSelect(p, { from: "map" });
       pin._moved = false;
     });
     pin.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); self.opts.onSelect(p); }
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); if (self.opts.onSelect) self.opts.onSelect(p, { from: "map" }); }
     });
+    pin.addEventListener("pointerenter", function (e) {
+      if (e.pointerType !== "mouse") return;
+      var r = self.el.getBoundingClientRect();
+      self.setHover(p, e.clientX - r.left, e.clientY - r.top);
+    });
+    pin.addEventListener("pointerleave", function () { self.setHover(null); });
     // Dragging a pin, only while editing positions.
     pin.addEventListener("pointerdown", function (e) {
-      e.stopPropagation();
       if (!self.editing) return;
+      e.stopPropagation();
       e.preventDefault();
       pin.setPointerCapture(e.pointerId);
       var rect = self.el.getBoundingClientRect();
@@ -1208,7 +1753,7 @@
         pin.removeEventListener("pointercancel", up);
         var d = p._drag;
         p._drag = null;
-        if (d && pin._moved) self.opts.onDrop(p, self.toLatLng(d.x, d.y));
+        if (d && pin._moved && self.opts.onDrop) self.opts.onDrop(p, self.toLatLng(d.x, d.y));
         else self.drawPins();
       }
       pin.addEventListener("pointermove", move);
@@ -1221,103 +1766,203 @@
 
   MapView.prototype.setItems = function (items, parcels) {
     this.items.forEach(function (p) { if (p._pin) p._pin.remove(); });
-    this.items = items;
+    this.items = items || [];
     if (parcels) this.parcels = parcels;
-    this.redraw();
+    this.invalidate();
   };
 
-  // Fit all placed pins in view, no closer than zoom 16.
-  MapView.prototype.fit = function (points) {
-    if (!points.length) return;
-    if (points.length === 1) return this.setView(points[0][0], points[0][1], 15);
-    var s = this.size();
+  // ---- Scale bar ------------------------------------------------------------------
+
+  MapView.prototype.drawScale = function () {
+    var c = this.toLatLng(this.w / 2, this.h / 2);
+    var s = niceScale(metresPerPixel(c.lat, this.z), Math.min(110, this.w / 4));
+    if (this.scaleBar._px !== Math.round(s.px)) {
+      this.scaleBar._px = Math.round(s.px);
+      this.scaleBar.style.width = Math.round(s.px) + "px";
+    }
+    if (this.scaleBar.firstChild.textContent !== s.text) this.scaleBar.firstChild.textContent = s.text;
+  };
+
+  // ---- Fitting -----------------------------------------------------------------------
+
+  // The zoom and centre that fit points in view with some padding (pixels
+  // to keep clear on each side, for panels over the map), no closer than
+  // maxZ. Whole zooms, so the tiles are sharp.
+  MapView.prototype.fitView = function (points, pad, maxZ) {
+    if (!points.length) return null;
+    pad = pad || {};
+    var l = pad.left || 0, r = pad.right || 0, t = pad.top || 0, b = pad.bottom || 0;
     var lats = points.map(function (p) { return p[0]; });
     var lngs = points.map(function (p) { return p[1]; });
     var n = Math.max.apply(null, lats), so = Math.min.apply(null, lats);
     var e = Math.max.apply(null, lngs), w = Math.min.apply(null, lngs);
-    var z = 16;
-    // Each zoom step out halves the pixel span; stop when it fits with a margin.
+    var availW = Math.max(80, this.w - l - r - 48), availH = Math.max(80, this.h - t - b - 48);
+    var z = maxZ || 17;
     while (z > MIN_Z) {
       var dx = (lngToTileX(e, z) - lngToTileX(w, z)) * TILE;
       var dy = (latToTileY(so, z) - latToTileY(n, z)) * TILE;
-      if (dx <= s.w - 60 && dy <= s.h - 60) break;
+      if (dx <= availW && dy <= availH) break;
       z--;
     }
-    this.z = z;
-    this.cx = ((lngToTileX(e, z) + lngToTileX(w, z)) / 2) * TILE;
-    this.cy = ((latToTileY(n, z) + latToTileY(so, z)) / 2) * TILE;
-    this.redraw();
+    // The middle of the box, moved so it sits in the middle of the clear area.
+    var mx = ((lngToTileX(e, z) + lngToTileX(w, z)) / 2) * TILE - (l - r) / 2;
+    var my = ((latToTileY(n, z) + latToTileY(so, z)) / 2) * TILE - (t - b) / 2;
+    return { z: z, lat: tileYToLat(my / TILE, z), lng: tileXToLng(mx / TILE, z) };
+  };
+  // Fit points in view, flying there unless told not to.
+  MapView.prototype.fit = function (points, opts) {
+    opts = opts || {};
+    var v = this.fitView(points, opts.pad, opts.maxZ || (points.length === 1 ? 16 : 17));
+    if (!v) return;
+    if (opts.animate === false) this.setView(v.lat, v.lng, v.z);
+    else this.flyTo(v.lat, v.lng, v.z);
   };
 
-  // Drag to pan with mouse, pen or finger; two fingers pinch to zoom.
+  // ---- Pointer, wheel and keys ------------------------------------------------------
+
+  // Drag to pan with mouse, pen or finger (let go moving and it glides);
+  // two fingers pinch to zoom smoothly around the point between them.
   MapView.prototype.bindPointer = function () {
     var self = this;
     var pointers = {};
     var pinch = null;
-    function list() { return Object.keys(pointers).map(function (k) { return pointers[k]; }); }
-    function spread() {
-      var l = list();
-      return Math.hypot(l[0].x - l[1].x, l[0].y - l[1].y);
-    }
+    var samples = [];
     var downAt = null;
+    var hoverAt = null;
+    var hoverFrame = 0;
+    function list() { return Object.keys(pointers).map(function (k) { return pointers[k]; }); }
+    function local(e) {
+      var r = self.el.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    }
+    function startPinch() {
+      var l = list();
+      var r = self.el.getBoundingClientRect();
+      var mx = (l[0].x + l[1].x) / 2 - r.left, my = (l[0].y + l[1].y) / 2 - r.top;
+      var o = self.origin();
+      var W = TILE * Math.pow(2, self.z);
+      pinch = { d0: Math.hypot(l[0].x - l[1].x, l[0].y - l[1].y) || 1, z0: self.z, ax: (o.x + mx) / W, ay: (o.y + my) / W };
+    }
     this.dragged = false;
     this.el.addEventListener("pointerdown", function (e) {
-      if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
-      if (!list().length) { downAt = { x: e.clientX, y: e.clientY }; self.dragged = false; }
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      self.anim = null;
+      self.inertia = null;
+      self.wheel = null;
+      if (!list().length) { downAt = { x: e.clientX, y: e.clientY }; self.dragged = false; samples = []; }
       self.el.focus({ preventScroll: true });
-      self.el.setPointerCapture(e.pointerId);
+      try { self.el.setPointerCapture(e.pointerId); } catch (err) { /* already released */ }
       pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
-      self.el.style.cursor = "grabbing";
-      if (list().length === 2) pinch = { d: spread() };
+      self.dragging = true;
+      self.el.classList.add("is-grabbing");
+      if (list().length === 2) startPinch();
     });
     this.el.addEventListener("pointermove", function (e) {
       var prev = pointers[e.pointerId];
-      if (!prev) return;
+      if (!prev) {
+        // Hover, with the mouse only; checked once a frame.
+        if (e.pointerType !== "mouse" || self.mode || !self.opts.onHover) {
+          if (self.measure && !self.measure.done) {
+            var q = local(e);
+            var ll = self.toLatLng(q.x, q.y);
+            self.measure.cursor = [ll.lat, ll.lng];
+            self.drawEdit();
+            self.measureChanged();
+          }
+          return;
+        }
+        hoverAt = local(e);
+        if (!hoverFrame) {
+          hoverFrame = requestAnimationFrame(function () {
+            hoverFrame = 0;
+            if (!hoverAt || self.isMoving()) return;
+            var hit = e.target && e.target.classList && e.target.classList.contains("emap-pin") ? self.hover : self.shapeAt(hoverAt.x, hoverAt.y);
+            self.setHover(hit, hoverAt.x, hoverAt.y);
+          });
+        }
+        return;
+      }
       var now = { x: e.clientX, y: e.clientY };
       pointers[e.pointerId] = now;
       // A press that moves more than a few pixels is a drag, not a click.
       if (downAt && Math.abs(now.x - downAt.x) + Math.abs(now.y - downAt.y) > 5) self.dragged = true;
-      if (list().length === 2) self.dragged = true;
-      if (pinch && list().length === 2) {
-        // A pinch zooms a whole step each time the fingers double or halve
-        // their distance, around the point between them.
-        var d = spread();
-        var l = list();
-        var rect = self.el.getBoundingClientRect();
-        var mx = (l[0].x + l[1].x) / 2 - rect.left, my = (l[0].y + l[1].y) / 2 - rect.top;
-        if (d > pinch.d * 1.6) { self.zoomBy(1, mx, my); pinch.d = d; }
-        else if (d < pinch.d / 1.6) { self.zoomBy(-1, mx, my); pinch.d = d; }
+      if (self.hover) self.setHover(null);
+      var l = list();
+      if (l.length === 2) {
+        self.dragged = true;
+        if (!pinch) startPinch();
+        var r = self.el.getBoundingClientRect();
+        var d = Math.hypot(l[0].x - l[1].x, l[0].y - l[1].y);
+        var mx = (l[0].x + l[1].x) / 2 - r.left, my = (l[0].y + l[1].y) / 2 - r.top;
+        // The point first between the fingers stays between them.
+        self.z = clampZ(pinch.z0 + Math.log(d / pinch.d0) / Math.LN2);
+        var W = TILE * Math.pow(2, self.z);
+        self.cx = pinch.ax * W - mx + self.w / 2;
+        self.cy = pinch.ay * W - my + self.h / 2;
+        self.redraw();
         return;
       }
-      self.panBy((now.x - prev.x) / list().length, (now.y - prev.y) / list().length);
+      if (!self.dragged) return;
+      samples.push({ t: performance.now(), x: now.x, y: now.y });
+      if (samples.length > 8) samples.shift();
+      self.panBy(now.x - prev.x, now.y - prev.y);
     });
     function end(e) {
+      if (!pointers[e.pointerId]) return;
       delete pointers[e.pointerId];
       if (list().length < 2) pinch = null;
-      if (!list().length) self.el.style.cursor = self.mode === "draw" || self.mode === "align" ? "crosshair" : "grab";
+      if (list().length) {
+        samples = [];
+        return;
+      }
+      self.dragging = false;
+      self.el.classList.remove("is-grabbing");
+      // Speed over the last 80 ms of the drag, in pixels a millisecond.
+      var t = performance.now();
+      var recent = samples.filter(function (s) { return t - s.t < 80; });
+      if (self.dragged && recent.length >= 2 && !REDUCED_MOTION) {
+        var a = recent[0], b = recent[recent.length - 1];
+        var dt = Math.max(8, b.t - a.t);
+        var vx = (b.x - a.x) / dt, vy = (b.y - a.y) / dt;
+        var speed = Math.hypot(vx, vy);
+        if (speed > 0.25) {
+          var cap = Math.min(1, 3 / speed);
+          self.inertia = { vx: vx * cap, vy: vy * cap, t: t };
+        }
+      }
+      self.redraw();
     }
     this.el.addEventListener("pointerup", end);
     this.el.addEventListener("pointercancel", end);
-    // A click (not a drag) adds a corner while drawing, otherwise selects the
-    // parcel under it. Pins and boundaries stop their own clicks.
+    this.el.addEventListener("pointerleave", function (e) {
+      if (e.pointerType === "mouse" && !pointers[e.pointerId]) { hoverAt = null; self.setHover(null); }
+    });
+    // A click (not a drag) adds a corner while drawing, a point while
+    // measuring, otherwise selects the shape under it (or nothing).
     this.el.addEventListener("click", function (e) {
       if (self.dragged) return;
-      var rect = self.el.getBoundingClientRect();
-      var sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      var q = local(e);
+      var pos = self.toLatLng(q.x, q.y);
       if (self.mode === "draw") {
-        var pos = self.toLatLng(sx, sy);
         self.draft.rings[0].push([pos.lat, pos.lng]);
         self.drawEdit();
         if (self.opts.onDraftChange) self.opts.onDraftChange();
         return;
       }
+      if (self.mode === "measure-line" || self.mode === "measure-area") {
+        var m = self.measure;
+        if (m.done) { m.pts = []; m.done = false; }
+        m.pts.push([pos.lat, pos.lng]);
+        self.drawEdit();
+        self.measureChanged();
+        return;
+      }
       if (self.mode === "align") {
-        if (self.opts.onAlignClick) self.opts.onAlignClick(sx, sy);
+        if (self.opts.onAlignClick) self.opts.onAlignClick(q.x, q.y);
         return;
       }
       if (self.mode) return;
-      var hit = self.parcelAt(sx, sy);
-      if (hit) self.opts.onSelect(hit);
+      if (self.opts.onSelect) self.opts.onSelect(self.shapeAt(q.x, q.y), { from: "map" });
     });
     this.el.addEventListener("dblclick", function (e) {
       // While drawing, a double-click closes the shape instead of zooming.
@@ -1326,39 +1971,254 @@
         if (self.opts.onFinishDraw) self.opts.onFinishDraw();
         return;
       }
+      if (self.mode === "measure-line" || self.mode === "measure-area") {
+        e.preventDefault();
+        var m = self.measure;
+        // The double-click's two clicks added the last point twice.
+        if (m.pts.length > 1) m.pts.pop();
+        m.done = true;
+        m.cursor = null;
+        self.drawEdit();
+        self.measureChanged();
+        return;
+      }
       if (self.mode) return;
-      var rect = self.el.getBoundingClientRect();
-      self.zoomBy(e.shiftKey ? -1 : 1, e.clientX - rect.left, e.clientY - rect.top);
+      var q = local(e);
+      self.zoomBy(e.shiftKey ? -1 : 1, q.x, q.y);
     });
   };
 
-  // The wheel zooms one step at a time around the cursor. Trackpads send
-  // many small events, so they are added up and a step taken per 100 units,
-  // at most one step every 200 ms.
+  // The wheel and trackpad zoom smoothly around the pointer. A mouse wheel
+  // notch is about half a zoom; a trackpad's many small events add up.
+  // Pinching on a trackpad arrives as a wheel event with ctrlKey set.
   MapView.prototype.bindWheel = function () {
     var self = this;
-    var sum = 0, last = 0;
     this.el.addEventListener("wheel", function (e) {
       e.preventDefault();
-      sum += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
-      var now = Date.now();
-      if (Math.abs(sum) < 100 || now - last < 200) return;
-      var rect = self.el.getBoundingClientRect();
-      self.zoomBy(sum < 0 ? 1 : -1, e.clientX - rect.left, e.clientY - rect.top);
-      sum = 0;
-      last = now;
+      var dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      var dz = Math.max(-1, Math.min(1, -dy * (e.ctrlKey ? 0.012 : 0.0045)));
+      var r = self.el.getBoundingClientRect();
+      var base = self.wheel ? self.wheel.target : self.anim && self.anim.type === "zoom" ? self.anim.z1 : self.z;
+      self.anim = null;
+      self.inertia = null;
+      self.wheel = { target: clampZ(base + dz), sx: e.clientX - r.left, sy: e.clientY - r.top, t: performance.now() };
+      if (self.hover) self.setHover(null);
+      self.hold(180);
+      self.redraw();
     }, { passive: false });
   };
 
   MapView.prototype.bindKeys = function () {
     var self = this;
     this.el.addEventListener("keydown", function (e) {
-      if (e.target !== self.el) return;
-      var step = 80;
+      if (e.target !== self.el || e.altKey || e.ctrlKey || e.metaKey) return;
+      var step = 120;
       var moves = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
-      if (moves[e.key]) { e.preventDefault(); self.panBy(moves[e.key][0], moves[e.key][1]); }
+      if (moves[e.key]) { e.preventDefault(); self.panSmooth(moves[e.key][0], moves[e.key][1]); }
       else if (e.key === "+" || e.key === "=") { e.preventDefault(); self.zoomBy(1); }
       else if (e.key === "-" || e.key === "_") { e.preventDefault(); self.zoomBy(-1); }
+    });
+  };
+
+  // ---- A picture of the view -------------------------------------------------------
+  //
+  // The view drawn onto a canvas at twice the screen's pixels and saved as
+  // PNG. Tiles come from another site: they are fetched again asking for
+  // CORS, and if any cannot be (or the canvas ends up tainted, which would
+  // stop it being saved) the picture has the land, plans and pins over a
+  // plain background instead, and says so. Perspective plans are drawn with
+  // the nearest flat fit, which is close at estate scale.
+
+  MapView.prototype.exportPng = function (opts) {
+    var self = this;
+    opts = opts || {};
+    var W = this.w, H = this.h, K = 2;
+    var o = this.origin();
+    var tiles = Object.keys(this.tiles).map(function (key) { return self.tiles[key]; })
+      .filter(function (t) { return t._z === self.tileZ && t._ok && !t._failed && self.tileOnScreen(t, o); });
+
+    function loadCors(t) {
+      return new Promise(function (resolve) {
+        var img = new Image();
+        img.crossOrigin = "anonymous";
+        img.referrerPolicy = "strict-origin-when-cross-origin";
+        var timer = setTimeout(function () { resolve(null); }, 6000);
+        img.onload = function () { clearTimeout(timer); resolve({ img: img, t: t }); };
+        img.onerror = function () { clearTimeout(timer); resolve(null); };
+        img.src = t.src;
+      });
+    }
+
+    function hatchPattern(g) {
+      var c = document.createElement("canvas");
+      c.width = c.height = 8;
+      var x = c.getContext("2d");
+      x.fillStyle = "#ECE8E1";
+      x.fillRect(0, 0, 8, 8);
+      x.strokeStyle = "#8A857D";
+      x.lineWidth = 1.2;
+      x.beginPath();
+      x.moveTo(-2, 10); x.lineTo(10, -2);
+      x.moveTo(-2, 2); x.lineTo(2, -2);
+      x.moveTo(6, 10); x.lineTo(10, 6);
+      x.stroke();
+      return g.createPattern(c, "repeat");
+    }
+
+    function render(loaded) {
+      var c = document.createElement("canvas");
+      c.width = Math.round(W * K);
+      c.height = Math.round(H * K);
+      var g = c.getContext("2d");
+      g.scale(K, K);
+      g.fillStyle = "#F3F0EA";
+      g.fillRect(0, 0, W, H);
+      if (loaded) {
+        if (self.base === "muted" && "filter" in g) g.filter = MUTED_FILTER;
+        loaded.forEach(function (x) {
+          var r = self.tileRect(x.t, o);
+          g.drawImage(x.img, r.x, r.y, TILE * r.s + 0.5, TILE * r.s + 0.5);
+        });
+        if ("filter" in g) g.filter = "none";
+      }
+      // Plans.
+      if (self.plansOn()) {
+        self.plans.forEach(function (plan) {
+          if (!plan.shown || !plan._img || !plan._img.complete) return;
+          var M = self.planMatrix(plan);
+          if (!M) return;
+          if (M[6] || M[7]) {
+            var w = plan.imageWidth, hh = plan.imageHeight;
+            M = solveAffine([[0, 0], [w, 0], [w, hh], [0, hh], [w / 2, hh / 2]].map(function (q) { var s = applyH(M, q[0], q[1]); return [q[0], q[1], s.x, s.y]; }));
+            if (!M) return;
+          }
+          g.save();
+          g.globalAlpha = plan.opacity;
+          g.setTransform(K * M[0], K * M[3], K * M[1], K * M[4], K * M[2], K * M[5]);
+          g.drawImage(plan._img, 0, 0, plan.imageWidth, plan.imageHeight);
+          g.restore();
+        });
+      }
+      // Land.
+      var layer = self.landLayer();
+      var keys = self.keys();
+      var hatch = hatchPattern(g);
+      var sel = self.selectedItem();
+      function shape(d, fill, stroke, opts2) {
+        if (!d) return;
+        var path = new Path2D(d);
+        if (fill) {
+          g.globalAlpha = opts2.fillAlpha;
+          g.fillStyle = fill === HATCH ? hatch : fill;
+          g.fill(path, "evenodd");
+        }
+        g.globalAlpha = opts2.strokeAlpha || 0.9;
+        g.strokeStyle = stroke;
+        g.lineWidth = opts2.width || 1;
+        g.setLineDash(opts2.dashed ? [5, 3] : []);
+        g.stroke(path);
+        g.setLineDash([]);
+        g.globalAlpha = 1;
+      }
+      self.visibleParcels(0).forEach(function (p) {
+        var st = layer.style(p, keys);
+        if (!st) return;
+        shape(self.pathData(p, p.rings), st.fill, st.stroke, { fillAlpha: st.fill === HATCH ? 0.85 : 0.34, dashed: st.dashed });
+      });
+      var pinLayer = self.pinColours();
+      self.items.forEach(function (p) {
+        if (!p.boundary || !p.boundary.length || !self.visible(p)) return;
+        var col = pinLayer.colour(p);
+        shape(self.pathData(p, [p.boundary]), col, col, { fillAlpha: 0.2 });
+      });
+      if (sel) {
+        var rings = sel.rings || (sel.boundary && sel.boundary.length ? [sel.boundary] : null);
+        if (rings && rings.length) shape(self.pathData(sel, rings), null, "#1E1E1C", { width: 1.6, strokeAlpha: 1 });
+      }
+      // Pins.
+      self.items.forEach(function (p) {
+        if (!p._shown) return;
+        var col = pinLayer.colour(p);
+        g.beginPath();
+        g.arc(p._sx, p._sy, 6, 0, Math.PI * 2);
+        g.fillStyle = p.locationApprox ? "rgba(253,252,250,0.9)" : col;
+        g.fill();
+        g.lineWidth = 1.5;
+        g.strokeStyle = p.locationApprox ? col : "#FDFCFA";
+        g.setLineDash(p.locationApprox ? [2, 2] : []);
+        g.stroke();
+        g.setLineDash([]);
+      });
+      // Labels as on screen.
+      g.font = "500 " + LABEL_FONT + "px Inter, system-ui, sans-serif";
+      g.textBaseline = "middle";
+      g.lineJoin = "round";
+      self.labels.forEach(function (l) {
+        g.textAlign = l.anchor === "start" ? "left" : "center";
+        g.lineWidth = 3;
+        g.strokeStyle = "rgba(253,252,250,0.92)";
+        g.strokeText(l.text, l.x, l.y);
+        g.fillStyle = "#1E1E1C";
+        g.fillText(l.text, l.x, l.y);
+      });
+      // Title, scale and credit.
+      if (opts.title) {
+        g.fillStyle = "rgba(253,252,250,0.94)";
+        g.fillRect(12, 12, Math.min(W - 24, 360), 50);
+        g.textAlign = "left";
+        g.fillStyle = "#1E1E1C";
+        g.font = "500 20px 'Cormorant Garamond', Georgia, serif";
+        g.fillText(opts.title, 24, 32);
+        g.font = "400 11px Inter, system-ui, sans-serif";
+        g.fillStyle = "#77736C";
+        g.fillText(opts.subtitle || "", 24, 50);
+      }
+      var cen = self.toLatLng(W / 2, H / 2);
+      var sc = niceScale(metresPerPixel(cen.lat, self.z), Math.min(110, W / 4));
+      g.fillStyle = "rgba(253,252,250,0.94)";
+      g.fillRect(12, H - 34, sc.px + 60, 22);
+      g.strokeStyle = "#1E1E1C";
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(20.5, H - 26); g.lineTo(20.5, H - 20.5); g.lineTo(20.5 + sc.px, H - 20.5); g.lineTo(20.5 + sc.px, H - 26);
+      g.stroke();
+      g.fillStyle = "#1E1E1C";
+      g.font = "400 11px Inter, system-ui, sans-serif";
+      g.textAlign = "left";
+      g.fillText(sc.text, 26 + sc.px, H - 22);
+      var src = self.source();
+      var credit = loaded ? (src === OSM ? "\u00a9 OpenStreetMap contributors" : src.attribution) : "Base map left out: its tiles could not be copied into a picture";
+      g.textAlign = "right";
+      var cw = g.measureText(credit).width;
+      g.fillStyle = "rgba(253,252,250,0.94)";
+      g.fillRect(W - cw - 24, H - 22, cw + 24, 22);
+      g.fillStyle = "#3A3936";
+      g.fillText(credit, W - 12, H - 11);
+      return c;
+    }
+
+    return Promise.all(tiles.map(loadCors)).then(function (loaded) {
+      var withTiles = loaded.length > 0 && loaded.every(Boolean);
+      var canvas = render(withTiles ? loaded : null);
+      if (withTiles) {
+        try {
+          canvas.getContext("2d").getImageData(0, 0, 1, 1);
+        } catch (e) {
+          withTiles = false;
+          canvas = render(null);
+        }
+      }
+      return new Promise(function (resolve, reject) {
+        try {
+          canvas.toBlob(function (b) {
+            if (b) resolve({ blob: b, tiles: withTiles });
+            else reject(new Error("This browser could not make the picture."));
+          }, "image/png");
+        } catch (e) {
+          // Tainted after all: draw it once more without tiles.
+          render(null).toBlob(function (b) { resolve({ blob: b, tiles: false }); }, "image/png");
+        }
+      });
     });
   };
 
@@ -1369,32 +2229,19 @@
   function ha(n) {
     return (Number(n) || 0).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " ha";
   }
-
-  function chip(colour, round) {
-    return css(h("span", { "aria-hidden": "true" }), { display: "inline-block", width: "12px", height: "12px", borderRadius: round ? "50%" : "2px", background: colour, marginRight: "5px", verticalAlign: "middle" });
-  }
-  function legendItem(swatchEl, text) {
-    return css(h("span", null, swatchEl, text), { marginRight: "14px", whiteSpace: "nowrap", display: "inline-block" });
-  }
-  function hatchChip() {
-    // The same look as the SVG hatch, as a CSS gradient (set from script,
-    // which the page's security policy allows).
-    var c = chip("#e0e0e0");
-    c.style.background = "repeating-linear-gradient(45deg, #616161 0 2px, #e0e0e0 2px 5px)";
-    return c;
-  }
-  function outlineChip(colour) {
-    return css(chip("transparent"), { border: "2px solid " + colour, boxSizing: "border-box" });
+  function haShort(n) {
+    var v = Number(n) || 0;
+    return v.toLocaleString("en-GB", { maximumFractionDigits: v >= 100 ? 0 : v >= 10 ? 1 : 2 }) + " ha";
   }
 
-  function legend(layerKey) {
-    var layer = LAYERS[layerKey];
-    return h("div", { class: "small" },
-      h("b", { text: "Pins: " }),
-      layer.legend.map(function (row) { return legendItem(chip(row[0], true), row[1]); }),
-      css(h("span", { class: "muted" },
-        css(h("span", { "aria-hidden": "true" }), { display: "inline-block", width: "12px", height: "12px", borderRadius: "50%", border: "2px dashed " + GREY, marginRight: "5px", verticalAlign: "middle", boxSizing: "border-box" }),
-        "Position from postcode, not checked"), { whiteSpace: "nowrap", display: "inline-block" }));
+  // A legend swatch: a filled square, a hatch, an outline, a dashed square,
+  // or a round pin.
+  function swatch(kind, colour) {
+    var s = h("span", { class: "emap-swatch is-" + kind, "aria-hidden": "true" });
+    if (kind === "fill" || kind === "pin") s.style.background = colour;
+    if (kind === "dashed" || kind === "outline" || kind === "approx") s.style.borderColor = colour;
+    if (kind === "dashed") s.style.background = colour;
+    return s;
   }
 
   // Colours for holdings and grants, the largest first, so the same page
@@ -1403,8 +2250,9 @@
     var ten = {}, gr = {};
     parcels.forEach(function (p) {
       if (p.tenancy) {
-        var t = ten[p.tenancy] || (ten[p.tenancy] = { id: p.tenancy, name: p.tenant || p.tenancy, ha: 0, live: p.holding !== "ended", rent: p.rent });
+        var t = ten[p.tenancy] || (ten[p.tenancy] = { id: p.tenancy, name: p.tenant || p.tenancy, ha: 0, live: p.holding !== "ended", rent: p.rent, parcels: [] });
         t.ha += p.hectares || 0;
+        t.parcels.push(p);
       }
       (p.grants || []).forEach(function (g) {
         var x = gr[g.id] || (gr[g.id] = { id: g.id, name: g.title, ha: 0 });
@@ -1419,8 +2267,9 @@
     parcels.forEach(function (p) {
       if (p.holding === "in-hand" || p.tenancy || !p.holdingColour) return;
       var k = p.holdingKey || p.holdingLabel || p.holdingColour;
-      var u = unl[k] || (unl[k] = { key: k, name: p.holdingLabel || "Unnamed holding", colour: p.holdingColour, ha: 0 });
+      var u = unl[k] || (unl[k] = { key: k, name: p.holdingLabel || "Unnamed holding", colour: p.holdingColour, ha: 0, parcels: [] });
       u.ha += p.hectares || 0;
+      u.parcels.push(p);
     });
     var keys = { tenancy: {}, grant: {}, tenancies: ranked(ten), grants: ranked(gr), byTenancy: ten, unlinked: ranked(unl) };
     keys.tenancies.forEach(function (t, i) { t.colour = keys.tenancy[t.id] = PALETTE[i % PALETTE.length]; });
@@ -1429,55 +2278,34 @@
     return keys;
   }
 
-  function landLegend(key, data, keys) {
-    if (key === "none" || !data.parcels.length) return null;
-    var items = [];
+  // The legend rows of a land layer, each with the hectares in it.
+  function landRows(key, parcels, keys) {
+    var layer = LAND_LAYERS[key];
+    if (!layer || key === "none") return [];
+    var haBy = {};
+    parcels.forEach(function (p) { var c = layer.cat(p, keys); haBy[c] = (haBy[c] || 0) + (p.hectares || 0); });
+    var rows = [];
+    function row(cat, kind, colour, label) {
+      if (!(cat in haBy)) return;
+      rows.push({ cat: cat, kind: kind, colour: colour, label: label, ha: haBy[cat] });
+    }
     if (key === "landuse") {
-      var present = {};
-      data.parcels.forEach(function (p) { present[p.landUse || ""] = true; });
-      Object.keys(USE_LABELS).forEach(function (u) { if (present[u]) items.push(legendItem(chip(USE_COLOURS[u]), USE_LABELS[u])); });
-      if (present[""]) items.push(legendItem(outlineChip(OUTLINE), "Use not recorded"));
+      Object.keys(USE_LABELS).forEach(function (u) { row(u, "fill", USE_COLOURS[u], USE_LABELS[u]); });
+      row("", "outline", OUTLINE, "Use not recorded");
     } else if (key === "holdings") {
-      items.push(legendItem(hatchChip(), "In hand, " + ha(keys.inHandHa)));
-      keys.tenancies.forEach(function (t) { items.push(legendItem(chip(t.colour), t.name + ", " + ha(t.ha) + (t.live ? "" : " (ended)"))); });
-      keys.unlinked.forEach(function (u) { items.push(legendItem(css(chip(u.colour), { border: "2px dashed " + u.colour, boxSizing: "border-box", opacity: "0.8" }), u.name + ", " + ha(u.ha) + " (from the plan, not linked)")); });
-      items.push(legendItem(outlineChip(OUTLINE), "Not recorded"));
+      row("in-hand", "hatch", null, "In hand");
+      keys.tenancies.forEach(function (t) { row("t:" + t.id, "fill", t.colour, t.name + (t.live ? "" : " (ended)")); });
+      keys.unlinked.forEach(function (u) { row("u:" + u.key, "dashed", u.colour, u.name + " (plan, not linked)"); });
+      row("none", "outline", OUTLINE, "Not recorded");
     } else if (key === "grants") {
-      keys.grants.forEach(function (g) { items.push(legendItem(chip(g.colour), g.name + ", " + ha(g.ha))); });
-      items.push(legendItem(outlineChip(OUTLINE), "Not under an agreement"));
-      if (!keys.grants.length) items.unshift(h("span", { class: "muted", text: "No parcels are linked to a grant yet. " }));
+      keys.grants.forEach(function (g) { row("g:" + g.id, "fill", g.colour, g.name); });
+      row("none", "outline", OUTLINE, "Not under an agreement");
     } else if (key === "woodland") {
-      Object.keys(MGMT_LABELS).forEach(function (m) { items.push(legendItem(chip(MGMT_COLOURS[m]), MGMT_LABELS[m])); });
-      items.push(legendItem(chip("#6F8A62"), "Management not recorded"));
+      Object.keys(MGMT_LABELS).forEach(function (m) { row(m, "fill", MGMT_COLOURS[m], MGMT_LABELS[m]); });
+      row("unrecorded", "fill", WOOD_DEFAULT, "Management not recorded");
+      row("open", "outline", "#B5B0A7", "Not woodland");
     }
-    return h("div", { class: "small" }, h("b", { text: "Land: " }), items);
-  }
-
-  function panelFor(p, data, opts) {
-    if (!p) {
-      return h("div", null,
-        h("h2", { text: "Estate map" }),
-        h("p", { class: "muted", text: "Click a pin, a property boundary or a parcel of land to see it here." }),
-        h("p", { class: "small muted", text: data.placed + " of " + data.properties.length + " properties are on the map." }),
-        data.checks && data.checks.land ? h("p", { class: "small muted", text: data.parcels.filter(function (x) { return x.rings.length; }).length + " of " + data.parcels.length + " land parcels have a boundary." }) : null);
-    }
-    var rows = [
-      ["Kind", KIND_LABELS[p.kind] || p.kind],
-      ["Postcode", p.postcode || "-"],
-      ["Occupancy", p.occupancy || "-"],
-      ["Tenant", p.tenant || "-"],
-      ["Rent a year", p.annualRent ? A.money(p.annualRent) : "-"],
-      ["Certificates missing", p.complianceMissing === null ? "Not checked" : String(p.complianceMissing)],
-      ["Open repairs", p.openRepairs === null ? "Not recorded" : String(p.openRepairs) + (p.hazard ? ", one is a hazard" : "")],
-      ["Position", p.lat === null ? "Not on the map" : p.locationApprox ? "From postcode, not checked" : "Checked"],
-    ];
-    return h("div", null,
-      h("h2", { text: p.name }),
-      h("dl", { class: "facts" }, rows.map(function (r) { return [h("dt", { text: r[0] }), h("dd", { text: r[1] })]; })),
-      h("p", null, h("a", { href: "#/reg/properties/" + encodeURIComponent(p.id), text: "Open the property record" })),
-      p.lat === null && data.canPosition
-        ? h("button", { type: "button", class: "secondary", text: "Put it at the middle of the map", onclick: function () { opts.place(p); } })
-        : null);
+    return rows;
   }
 
   function holdingText(p) {
@@ -1488,38 +2316,12 @@
     return "Not recorded";
   }
 
-  function parcelPanel(p, keys, opts) {
-    var areaText = ha(p.hectares) + (p.areaHa !== null ? " measured" : p.hectaresStated !== null ? " stated" : "");
-    if (p.areaHa !== null && p.hectaresStated !== null) areaText += ", " + ha(p.hectaresStated) + " stated";
-    var t = p.tenancy ? keys.byTenancy[p.tenancy] : null;
-    var rentText = p.rent ? A.money(p.rent) + (t && t.ha > 0 ? ", about " + A.money(Math.round(p.rent / t.ha)) + " a hectare over " + ha(t.ha) : "") : "-";
-    var woody = p.landUse === "woodland" || p.compartment || p.management;
-    var rows = [
-      ["RPA parcel id", p.parcelId || "-"],
-      ["Area", areaText],
-      ["Land use", USE_LABELS[p.landUse] || "Not recorded"],
-      woody ? ["Compartment", p.compartment || "-"] : null,
-      woody ? ["Management", MGMT_LABELS[p.management] || "-"] : null,
-      woody && p.species ? ["Species", p.species] : null,
-      ["Holding", holdingText(p)],
-      p.tenancy ? ["Rent a year", rentText] : null,
-      ["Grants", p.grants.length ? p.grants.map(function (g) { return g.title; }).join("; ") : "None"],
-      ["Designations", p.designations.length ? p.designations.join(", ") : "None recorded"],
-    ].filter(Boolean);
-    return h("div", null,
-      h("h2", { text: p.name }),
-      p.toConfirm ? h("p", null, h("span", { class: "pill declined", text: "To confirm" })) : null,
-      h("dl", { class: "facts" }, rows.map(function (r) { return [h("dt", { text: r[0] }), h("dd", { text: r[1] })]; })),
-      h("p", null, h("a", { href: "#/reg/parcels/" + encodeURIComponent(p.id), text: "Open the parcel record" })),
-      p.tenancy ? h("p", null, h("a", { href: "#/reg/tenancies/" + encodeURIComponent(p.tenancy), text: "Open the tenancy" })) : null,
-      p.grants.map(function (g) { return h("p", { class: "small" }, h("a", { href: "#/reg/grants/" + encodeURIComponent(g.id), text: g.title })); }),
-      h("p", null,
-        p.tenancy ? h("button", { type: "button", class: "secondary", text: "Show only this holding", onclick: function () { opts.filter("tenancy:" + p.tenancy); } }) : null, " ",
-        p.rings.length
-          ? h("button", { type: "button", class: "secondary", text: "Edit shape", onclick: function () { opts.edit(p); } })
-          : h("button", { type: "button", class: "secondary", text: "Draw its boundary", onclick: function () { opts.draw(p); } })),
-      !p.rings.length ? h("p", { class: "small muted", text: "No boundary yet, so it is not drawn on the map." }) : null);
+  // Whole pounds for the big figures in the drawer; pence stay in the lists.
+  function pounds(p) {
+    return p === null || p === undefined ? "-" : "\u00a3" + Math.round(p / 100).toLocaleString("en-GB");
   }
+
+  function dateText(iso) { return iso ? A.date(iso) : "-"; }
 
   // #/map, or #/map/<layer>[/<register>/<id>] from links elsewhere:
   //   #/map/holdings/tenancies/TN-..  one holding, fitted to view
@@ -1530,7 +2332,7 @@
   function mapPage(parts) {
     parts = parts || [];
     if (parts[0] && LAND_LAYERS[parts[0]]) saved.land = parts[0];
-    else if (parts[0] && LAYERS[parts[0]]) saved.layer = parts[0];
+    else if (parts[0] && LAYERS[parts[0]]) { saved.layer = parts[0]; saved.pins = true; }
     var what = parts[1], id = parts[2] ? decodeURIComponent(parts[2]) : null;
     if (what && id) {
       var map = { tenancies: "tenancy:", grants: "grant:", use: "use:", holding: "holding:" };
@@ -1540,7 +2342,7 @@
     }
     planUrls.forEach(function (u) { URL.revokeObjectURL(u); });
     planUrls = [];
-    A.show(h("h1", { text: "Estate map" }), h("p", { class: "muted", text: "Loading…" }));
+    A.show(h("div", { class: "emap-page is-loading" }, h("h1", { class: "emap-sr", text: "Estate map" }), h("p", { class: "emap-loading muted", text: "Loading the map\u2026" })));
     UI.load().then(function () { return A.api("GET", "mapdata"); }).then(function (data) {
       drawPage(data);
     }).catch(function (e) {
@@ -1574,26 +2376,18 @@
     return opts;
   }
 
-  function printMap(hide) {
-    // The admin CSP blocks inline style elements, so hide the header and the
-    // controls directly for the print and put them back afterwards.
-    var els = [document.querySelector("header.top")].concat(hide).filter(Boolean);
-    var was = els.map(function (el) { return el.style.display; });
-    els.forEach(function (el) { el.style.display = "none"; });
-    function restore() {
-      els.forEach(function (el, i) { el.style.display = was[i]; });
-      window.removeEventListener("afterprint", restore);
-    }
-    window.addEventListener("afterprint", restore);
-    window.print();
-    // Some browsers block in print(); others return at once and fire afterprint later.
-    setTimeout(restore, 1000);
+  function median(xs) {
+    var s = xs.slice().sort(function (a, b) { return a - b; });
+    return s.length ? s[Math.floor(s.length / 2)] : 0;
   }
 
+  function isSmall() { return window.matchMedia ? window.matchMedia("(max-width: 640px)").matches : window.innerWidth <= 640; }
+
   function drawPage(data) {
-    var kinds = saved.kinds || Object.keys(KIND_LABELS).reduce(function (o, k) { o[k] = true; return o; }, {});
-    saved.kinds = kinds;
     data.parcels = data.parcels || [];
+    data.tenancies = data.tenancies || {};
+    var aerial = (data.basemaps && data.basemaps.aerial) || null;
+    if (saved.base === "aerial" && !aerial) saved.base = "muted";
     var selectedId = null;
     var byId = {};
     data.properties.forEach(function (p) { byId[p.id] = p; });
@@ -1601,57 +2395,775 @@
     data.placed = data.properties.filter(function (p) { return p.lat !== null; }).length;
     var keys = landKeys(data.parcels);
     var hasLand = Boolean(data.checks && data.checks.land);
+    var small = isSmall();
 
-    var panel = css(h("aside", { class: "panel", "aria-live": "polite" }), { flex: "0 0 290px", maxWidth: "100%", margin: "0" });
-    var legendBox = h("div");
-    var readout = h("p", { class: "small", "aria-live": "polite" });
+    // Land that goes with each property: parcels linked to it, or let under
+    // one of its live tenancies.
+    var parcelsByProperty = {}, parcelsByTenancy = {};
+    data.parcels.forEach(function (q) {
+      if (q.property) (parcelsByProperty[q.property] = parcelsByProperty[q.property] || []).push(q);
+      if (q.tenancy) (parcelsByTenancy[q.tenancy] = parcelsByTenancy[q.tenancy] || []).push(q);
+    });
+    function landOf(p) {
+      var seen = {}, out = [];
+      var all = (parcelsByProperty[p.id] || []).slice();
+      (p.tenancies || []).forEach(function (t) { all = all.concat(parcelsByTenancy[t] || []); });
+      all.forEach(function (q) { if (!seen[q.id]) { seen[q.id] = true; out.push(q); } });
+      return out;
+    }
+    var propHa = {};
+    data.properties.forEach(function (p) {
+      var land = landOf(p);
+      var sum = land.reduce(function (s, q) { return s + (q.hectares || 0); }, 0);
+      propHa[p.id] = land.length && sum > 0 ? { ha: sum, parcels: land.length } : p.hectares ? { ha: p.hectares, fromAcres: true } : null;
+    });
 
-    function select(p) {
-      selectedId = p ? p.id : null;
+    function hiddenLand() { return saved.hiddenLand[saved.land] || (saved.hiddenLand[saved.land] = {}); }
+    function hiddenPins() { return saved.hiddenPins[saved.layer] || (saved.hiddenPins[saved.layer] = {}); }
+    function landCat(p) { return (LAND_LAYERS[saved.land] || LAND_LAYERS.none).cat(p, keys); }
+    function parcelShown(p) { return filterMatch(saved.filter, p) && !hiddenLand()[landCat(p)]; }
+    function pinShown(p) { return !hiddenPins()[LAYERS[saved.layer].colour(p)]; }
+
+    // ---- The frame: map, floating panels and the detail drawer --------------
+
+    var root = h("div", { class: "emap-page" });
+    var panel = h("div", { class: "emap-drawer__body" });
+    var drawerKind = null;
+    var grip = h("button", { type: "button", class: "emap-drawer__grip", "aria-label": "Drag down to close, or tap to make taller" });
+    var drawer = h("aside", { class: "emap-card emap-drawer", "aria-label": "Details" },
+      grip,
+      h("button", { type: "button", class: "emap-btn emap-drawer__close", "aria-label": "Close", title: "Close (Esc)", onclick: function () { closeAll(); } }, icon(ICONS.close)),
+      panel);
+    drawer.inert = true;
+
+    // The layers panel folds to its heading while the drawer is open, and
+    // opens again after if it was open before.
+    var layersWasOpen = null;
+    function openDrawer(kind) {
+      if (layersWasOpen === null && typeof setLayersOpen === "function") {
+        layersWasOpen = saved.layersOpen;
+        setLayersOpen(false);
+      }
+      drawerKind = kind;
+      root.classList.add("has-drawer");
+      drawer.inert = false;
+      panel.scrollTop = 0;
+    }
+    function closeDrawer() {
+      if (layersWasOpen !== null) {
+        setLayersOpen(layersWasOpen);
+        layersWasOpen = null;
+      }
+      drawerKind = null;
+      root.classList.remove("has-drawer");
+      root.classList.remove("sheet-tall");
+      drawer.inert = true;
+    }
+    function fillPanel(nodes, kind) {
       panel.textContent = "";
-      if (p && p.rings) panel.appendChild(parcelPanel(p, keys, { edit: startEdit, draw: startDraw, filter: setFilter }));
-      else panel.appendChild(panelFor(p, data, { place: placeAtCentre }));
+      A.append(panel, nodes);
+      openDrawer(kind || "mode");
+    }
+    // Closing the drawer while drawing or aligning cancels that too.
+    function closeAll() {
+      if (view.mode && view.mode.indexOf("measure") !== 0) return cancelMode();
+      selectedId = null;
+      closeDrawer();
       view.redraw();
     }
 
-    function parcelShown(p) { return filterMatch(saved.filter, p); }
+    // On a phone the drawer is a sheet from the bottom: tap the grip to make
+    // it taller, drag it down to close.
+    (function () {
+      var start = null;
+      grip.addEventListener("pointerdown", function (e) { start = e.clientY; grip.setPointerCapture(e.pointerId); });
+      grip.addEventListener("pointermove", function (e) {
+        if (start === null) return;
+        var dy = Math.max(0, e.clientY - start);
+        drawer.style.transform = dy ? "translateY(" + dy + "px)" : "";
+      });
+      function up(e) {
+        if (start === null) return;
+        var dy = e.clientY - start;
+        start = null;
+        drawer.style.transform = "";
+        if (dy > 70) closeAll();
+        else if (Math.abs(dy) < 6) root.classList.toggle("sheet-tall");
+      }
+      grip.addEventListener("pointerup", up);
+      grip.addEventListener("pointercancel", up);
+    })();
+
+    // Room kept clear of the panels when fitting something in view.
+    function pad() {
+      if (isSmall()) return { top: 72, bottom: root.classList.contains("has-drawer") ? Math.round(view.h * 0.5) : 24, left: 0, right: 0 };
+      return { top: 24, left: 24, bottom: 24, right: root.classList.contains("has-drawer") ? 400 : 260 };
+    }
+
+    // ---- Hover card --------------------------------------------------------------
+
+    var hv = { name: h("b"), line: h("span"), area: h("span", { class: "emap-hovercard__ha" }) };
+    var hoverEl = h("div", { class: "emap-hovercard", "aria-hidden": "true", hidden: true }, hv.name, hv.line, hv.area);
+    function hoverCard(item, sx, sy) {
+      view.el.classList.toggle("is-pointer", Boolean(item));
+      if (!item || view.mode) { hoverEl.hidden = true; return; }
+      hv.name.textContent = item.name;
+      if (item.rings) {
+        hv.line.textContent = item.tenant || (item.holding === "in-hand" ? "In hand" : item.holdingLabel || USE_LABELS[item.landUse] || "");
+        hv.area.textContent = ha(item.hectares);
+      } else {
+        hv.line.textContent = item.tenant || item.occupancy || "";
+        var hp = propHa[item.id];
+        hv.area.textContent = hp ? ha(hp.ha) : KIND_LABELS[item.kind] || "";
+      }
+      hoverEl.hidden = false;
+      var x = Math.max(8, Math.min(sx + 16, view.w - 236));
+      var y = sy + 16 > view.h - 90 ? sy - 82 : sy + 16;
+      hoverEl.style.transform = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
+    }
+
+    // ---- The map -------------------------------------------------------------------
 
     var view = new MapView({
       z: saved.z || data.zoom || 14,
       lat: saved.lat !== null ? saved.lat : data.centre.lat,
       lng: saved.lng !== null ? saved.lng : data.centre.lng,
+      base: saved.base,
+      aerial: aerial,
+      controls: false,
       layer: function () { return saved.layer; },
-      landLayer: function () { return saved.land; },
+      landLayer: function () { return hasLand ? saved.land : "none"; },
       landKeys: function () { return keys; },
       parcelShown: parcelShown,
+      isShown: pinShown,
+      pinsOn: function () { return saved.pins; },
+      plansOn: function () { return saved.plansOn; },
       selected: function () { return selectedId; },
-      isShown: function (p) { return kinds[p.kind] !== false; },
-      onSelect: select,
+      onSelect: function (p) {
+        // A click on empty map closes the details, not a form.
+        if (!p) { if (drawerKind === "detail") closeAll(); return; }
+        select(p);
+      },
+      onHover: hoverCard,
       onDrop: move,
       onMove: function (c) { saved.z = c.z; saved.lat = c.lat; saved.lng = c.lng; updateReadout(); },
       onDraftChange: function () { if (draftInfo) draftInfo(); },
       onFinishDraw: function () { finishDraw(); },
       onAlignClick: function (sx, sy) { alignClick(sx, sy); },
       onAlignChange: function () { renderAlign(); },
+      onMeasure: renderMeasure,
     });
 
-    // "Land shown" is every parcel the filter lets through; "in view" is
-    // those whose boundary box touches the map as it is now.
-    function updateReadout() {
-      if (!hasLand) return;
-      var shown = data.parcels.filter(parcelShown);
-      var total = shown.reduce(function (s, p) { return s + (p.hectares || 0); }, 0);
-      var box = view.viewBox();
-      var inView = shown.filter(function (p) {
-        if (!p.rings.length) return false;
-        if (!p._bbox) p._bbox = bboxOf(p.rings);
-        return overlaps(p._bbox, box);
-      }).reduce(function (s, p) { return s + (p.hectares || 0); }, 0);
-      var noShape = shown.filter(function (p) { return !p.rings.length; }).length;
-      readout.textContent = "Hectares: " + ha(total) + " in " + shown.length + " parcel" + (shown.length === 1 ? "" : "s") + " shown, " + ha(inView) + " in view." +
-        (noShape ? " " + noShape + " without a boundary are counted but not drawn." : "");
+    function select(p, opts) {
+      selectedId = p ? p.id : null;
+      hoverEl.hidden = true;
+      if (p) fillPanel(p.rings ? parcelDetail(p) : propertyDetail(p), "detail");
+      else if (drawerKind === "detail") closeDrawer();
+      view.redraw();
+      if (p && opts && opts.fly) flyToItem(p);
     }
 
+    function flyToItem(p) {
+      if (p.rings && p.rings.length) return view.fit(parcelPoints([p]), { pad: pad(), maxZ: 16 });
+      if (p.lat !== null && p.lat !== undefined) view.fit([[p.lat, p.lng]], { pad: pad(), maxZ: Math.max(16, Math.round(view.z)) });
+    }
+
+    // ---- Detail drawer contents ------------------------------------------------
+
+    function figure(value, label, note) {
+      return h("div", { class: "emap-fig" }, h("b", { text: value }), h("span", { text: label }), note ? h("small", { text: note }) : null);
+    }
+    function facts(rows) {
+      return h("dl", { class: "emap-facts" }, rows.filter(Boolean).map(function (r) { return [h("dt", { text: r[0] }), h("dd", { text: r[1] })]; }));
+    }
+    // A row in "Needs attention": a dot coloured by how urgent, and words.
+    function check(tone, text) {
+      return h("li", { class: "emap-check is-" + tone }, h("i", { "aria-hidden": "true" }), h("span", { text: text }));
+    }
+    function countCheck(n, one, many, none, notRecorded, toneFor) {
+      if (n === null || n === undefined) return check("muted", notRecorded);
+      if (!n) return check("good", none);
+      return check(toneFor ? toneFor(n) : "warn", n + " " + (n === 1 ? one : many));
+    }
+    function leaseRows(t) {
+      if (!t) return [];
+      return [
+        ["Lease start", dateText(t.startDate)],
+        ["Lease end", dateText(t.endDate)],
+        t.reviewDate ? ["Rent review", dateText(t.reviewDate)] : null,
+        t.breakDate ? ["Break", dateText(t.breakDate)] : null,
+      ];
+    }
+    function linkList(items) {
+      return h("ul", { class: "emap-links" }, items.filter(Boolean).map(function (x) { return h("li", null, h("a", { href: x[0], text: x[1] })); }));
+    }
+    function actionsRow(buttons) {
+      buttons = buttons.filter(Boolean);
+      return buttons.length ? h("div", { class: "emap-actions" }, buttons) : null;
+    }
+    function smallButton(text, fn, primary) {
+      return h("button", { type: "button", class: primary ? "emap-action is-primary" : "emap-action", text: text, onclick: fn });
+    }
+
+    function propertyDetail(p) {
+      var hp = propHa[p.id];
+      var tens = (p.tenancies || []).map(function (id) { return data.tenancies[id]; }).filter(Boolean);
+      var t = tens[0];
+      var perHa = hp && hp.ha > 0 && p.annualRent ? pounds(p.annualRent / hp.ha) : "-";
+      var land = landOf(p).filter(function (q) { return q.rings.length; });
+      return [
+        h("p", { class: "emap-eyebrow", text: [KIND_LABELS[p.kind] || p.kind, p.postcode].filter(Boolean).join(", ") }),
+        h("h2", { class: "emap-title", text: p.name }),
+        h("p", { class: "emap-sub", text: p.tenant ? (p.occupancy === "Family use" ? "Family use, " : "Let to ") + p.tenant : p.occupancy || "" }),
+        h("div", { class: "emap-figs" },
+          figure(p.annualRent ? pounds(p.annualRent) : "-", "Rent a year"),
+          figure(hp ? haShort(hp.ha) : "-", "Hectares", hp ? (hp.fromAcres ? "from acres on record" : hp.parcels + " parcel" + (hp.parcels === 1 ? "" : "s")) : null),
+          figure(perHa, "Rent per ha", perHa !== "-" ? "estimate" : null)),
+        h("h3", { class: "emap-h", text: "Needs attention" }),
+        h("ul", { class: "emap-checks" },
+          countCheck(p.openCases, "open case", "open cases", "No open cases", "Cases not recorded"),
+          p.openRepairs === null ? check("muted", "Repairs not recorded")
+            : p.hazard ? check("bad", p.openRepairs + " open repair" + (p.openRepairs === 1 ? "" : "s") + ", one is a hazard")
+              : countCheck(p.openRepairs, "open repair", "open repairs", "No open repairs"),
+          countCheck(p.complianceMissing, "certificate missing", "certificates missing", "Certificates complete", "Compliance not checked", function (n) { return n >= 3 ? "bad" : "warn"; })),
+        h("h3", { class: "emap-h", text: "Tenancy" }),
+        t ? facts([["Tenant", t.tenant || "-"], ["Rent a year", t.rent !== null ? A.money(t.rent) : "-"]].concat(leaseRows(t)))
+          : h("p", { class: "emap-muted", text: p.occupancy === "Vacant" ? "Vacant. No live tenancy." : "No live tenancy." }),
+        tens.length > 1 ? h("p", { class: "emap-muted", text: "And " + (tens.length - 1) + " more live tenanc" + (tens.length === 2 ? "y" : "ies") + " here." }) : null,
+        facts([["Position", p.lat === null ? "Not on the map" : p.locationApprox ? "From postcode, not checked" : "Checked"]]),
+        linkList([["#/reg/properties/" + encodeURIComponent(p.id), "Open the property record"]].concat(tens.map(function (x) { return ["#/reg/tenancies/" + encodeURIComponent(x.id), "Open the tenancy, " + (x.tenant || x.id)]; }))),
+        actionsRow([
+          land.length ? smallButton("Show its land", function () { view.fit(parcelPoints(land), { pad: pad() }); }) : null,
+          p.lat === null && data.canPosition ? smallButton("Put it at the middle of the map", function () { placeAtCentre(p); }) : null,
+        ]),
+      ];
+    }
+
+    function parcelDetail(p) {
+      var t = p.tenancy ? data.tenancies[p.tenancy] : null;
+      var hk = p.tenancy ? keys.byTenancy[p.tenancy] : null;
+      var rent = t && t.rent !== null ? t.rent : p.rent;
+      var perHa = rent && hk && hk.ha > 0 ? pounds(rent / hk.ha) : "-";
+      var areaNote = p.areaHa !== null ? "measured" : p.hectaresStated !== null ? "stated" : null;
+      var prop = t && t.property ? byId[t.property] : p.property ? byId[p.property] : null;
+      var isWood = woody(p);
+      return [
+        h("p", { class: "emap-eyebrow", text: "Parcel" + (p.parcelId ? ", " + p.parcelId : "") }),
+        h("h2", { class: "emap-title", text: p.name }),
+        h("p", { class: "emap-sub", text: holdingText(p) }),
+        p.toConfirm ? h("p", null, h("span", { class: "pill declined", text: "To confirm" })) : null,
+        h("div", { class: "emap-figs" },
+          figure(haShort(p.hectares), "Hectares", areaNote + (p.areaHa !== null && p.hectaresStated !== null ? ", " + haShort(p.hectaresStated) + " stated" : "")),
+          figure(rent ? pounds(rent) : "-", rent ? "Rent a year, holding" : "Rent a year"),
+          figure(perHa, "Rent per ha", perHa !== "-" ? "over " + haShort(hk.ha) : null)),
+        t || prop ? h("h3", { class: "emap-h", text: "Needs attention" }) : null,
+        t || prop ? h("ul", { class: "emap-checks" },
+          countCheck(t ? t.openCases : prop ? prop.openCases : null, "open case", "open cases", "No open cases", "Cases not recorded"),
+          countCheck(t ? t.openRepairs : prop ? prop.openRepairs : null, "open repair", "open repairs", "No open repairs", "Repairs not recorded"),
+          prop ? countCheck(prop.complianceMissing, "certificate missing", "certificates missing", "Certificates complete", "Compliance not checked", function (n) { return n >= 3 ? "bad" : "warn"; }) : null) : null,
+        t ? h("h3", { class: "emap-h", text: "Tenancy" }) : null,
+        t ? facts([["Tenant", t.tenant || "-"], t.propertyName ? ["Property", t.propertyName] : null].concat(leaseRows(t))) : null,
+        h("h3", { class: "emap-h", text: "Land" }),
+        facts([
+          ["Land use", USE_LABELS[p.landUse] || "Not recorded"],
+          isWood ? ["Compartment", p.compartment || "-"] : null,
+          isWood ? ["Management", MGMT_LABELS[p.management] || "-"] : null,
+          isWood && p.species ? ["Species", p.species] : null,
+          hk ? ["Holding", haShort(hk.ha) + " in " + hk.parcels.length + " parcel" + (hk.parcels.length === 1 ? "" : "s")] : null,
+          ["Grants", p.grants.length ? p.grants.map(function (g) { return g.title; }).join("; ") : "None"],
+          ["Designations", p.designations.length ? p.designations.join(", ") : "None recorded"],
+        ]),
+        !p.rings.length ? h("p", { class: "emap-muted", text: "No boundary yet, so it is not drawn on the map." }) : null,
+        linkList([
+          ["#/reg/parcels/" + encodeURIComponent(p.id), "Open the parcel record"],
+          p.tenancy ? ["#/reg/tenancies/" + encodeURIComponent(p.tenancy), "Open the tenancy"] : null,
+          prop ? ["#/reg/properties/" + encodeURIComponent(prop.id), "Open " + prop.name] : null,
+        ].concat(p.grants.map(function (g) { return ["#/reg/grants/" + encodeURIComponent(g.id), g.title]; }))),
+        actionsRow([
+          p.tenancy ? smallButton("Show only this holding", function () { setFilter("tenancy:" + p.tenancy); fitParcels(data.parcels.filter(parcelShown)); }) : null,
+          p.rings.length ? smallButton("Edit shape", function () { startEdit(p); }) : smallButton("Draw its boundary", function () { startDraw(p); }),
+        ]),
+      ];
+    }
+
+    // ---- Readout and legend ------------------------------------------------------
+
+    var readout = h("p", { class: "emap-readout", "aria-live": "polite" });
+    // "Shown" is every parcel the filter and legend let through; "in view"
+    // is those whose boundary box touches the map as it is now.
+    function updateReadout() {
+      if (!hasLand || saved.land === "none") { readout.textContent = ""; return; }
+      var shown = data.parcels.filter(parcelShown);
+      var total = shown.reduce(function (s, p) { return s + (p.hectares || 0); }, 0);
+      var box = view.viewBox(0);
+      var inView = shown.filter(function (p) { return p.rings.length && overlaps(bboxCached(p), box); })
+        .reduce(function (s, p) { return s + (p.hectares || 0); }, 0);
+      var noShape = shown.filter(function (p) { return !p.rings.length; }).length;
+      readout.textContent = haShort(total) + " shown in " + shown.length + " parcel" + (shown.length === 1 ? "" : "s") + ", " + haShort(inView) + " in view." +
+        (noShape ? " " + noShape + " without a boundary are counted, not drawn." : "");
+    }
+
+    var legendBody = h("div", { class: "emap-legend__body" });
+    var legendTotal = h("span", { class: "emap-legend__total" });
+    var legendToggle = h("button", { type: "button", class: "emap-legend__toggle", "aria-expanded": "true" }, h("span", { class: "emap-legend__title", text: "Legend" }), legendTotal);
+    var legendBox = h("section", { class: "emap-card emap-legend", "aria-label": "Legend" }, legendToggle, legendBody);
+    if (saved.legendOpen === null) saved.legendOpen = !small;
+    function setLegendOpen(open) {
+      saved.legendOpen = open;
+      legendBox.classList.toggle("is-collapsed", !open);
+      legendToggle.setAttribute("aria-expanded", String(open));
+    }
+    legendToggle.addEventListener("click", function () { setLegendOpen(!saved.legendOpen); });
+    setLegendOpen(saved.legendOpen);
+
+    // A legend row: click to hide or show its land (or pins); point at it
+    // to pick its land out on the map.
+    function legendRow(row, hidden, onToggle, emph, valueText) {
+      var b = h("button", { type: "button", class: "emap-legend__item", "aria-pressed": String(!hidden), title: hidden ? "Show" : "Hide" },
+        swatch(row.kind, row.colour), h("span", { class: "emap-legend__label", text: row.label }), h("span", { class: "emap-legend__ha", text: valueText }));
+      b.addEventListener("click", onToggle);
+      if (emph) {
+        b.addEventListener("pointerenter", function () { view.setEmphasis(emph); });
+        b.addEventListener("pointerleave", function () { view.setEmphasis(null); });
+        b.addEventListener("focus", function () { view.setEmphasis(emph); });
+        b.addEventListener("blur", function () { view.setEmphasis(null); });
+      }
+      return b;
+    }
+
+    function drawLegend() {
+      var scroll = legendBody.scrollTop;
+      legendBody.textContent = "";
+      var land = hasLand ? landRows(saved.land, data.parcels, keys) : [];
+      var hid = hiddenLand();
+      var shownHa = 0;
+      if (land.length) {
+        land.forEach(function (r) { if (!hid[r.cat]) shownHa += r.ha; });
+        legendTotal.textContent = haShort(shownHa);
+        var list = h("div", { class: "emap-legend__list" }, land.map(function (r) {
+          return legendRow(r, hid[r.cat], function () {
+            if (hid[r.cat]) delete hid[r.cat]; else hid[r.cat] = true;
+            view.setEmphasis(null);
+            afterFilter();
+          }, function (p) { return landCat(p) === r.cat; }, haShort(r.ha));
+        }));
+        A.append(legendBody, [h("h3", { class: "emap-h", text: LAND_LAYERS[saved.land].label }), list]);
+        if (Object.keys(hid).length) legendBody.appendChild(h("button", { type: "button", class: "emap-linkbtn", text: "Show all", onclick: function () { saved.hiddenLand[saved.land] = {}; afterFilter(); } }));
+      } else legendTotal.textContent = "";
+      if (saved.pins) {
+        var pl = LAYERS[saved.layer];
+        var ph = hiddenPins();
+        var counts = {};
+        data.properties.forEach(function (p) { if (p.lat !== null) { var c = pl.colour(p); counts[c] = (counts[c] || 0) + 1; } });
+        A.append(legendBody, [
+          h("h3", { class: "emap-h", text: "Pins by " + pl.label.toLowerCase() }),
+          h("div", { class: "emap-legend__list" }, pl.legend.filter(function (r) { return counts[r[0]]; }).map(function (r) {
+            return legendRow({ kind: "pin", colour: r[0], label: r[1] }, ph[r[0]], function () {
+              if (ph[r[0]]) delete ph[r[0]]; else ph[r[0]] = true;
+              drawLegend();
+              view.invalidate();
+            }, null, String(counts[r[0]]));
+          })),
+          h("p", { class: "emap-legend__note" }, swatch("approx", GREY), "Position from postcode, not checked"),
+        ]);
+      }
+      legendBody.appendChild(readout);
+      legendBody.scrollTop = scroll;
+      updateReadout();
+    }
+
+    // The land shown changed: redraw, recount, re-list.
+    function afterFilter() {
+      drawLegend();
+      renderChip();
+      view.invalidate();
+    }
+
+    // ---- Layers panel ---------------------------------------------------------------
+
+    function segmented(label, options, value, onChange) {
+      var buttons = [];
+      var wrap = h("div", { class: "emap-seg", role: "radiogroup", "aria-label": label });
+      options.forEach(function (o) {
+        var b = h("button", { type: "button", class: "emap-seg__btn", role: "radio", "aria-checked": String(o[0] === value), text: o[1] });
+        b._v = o[0];
+        b.addEventListener("click", function () { wrap.set(o[0]); onChange(o[0]); });
+        buttons.push(b);
+        wrap.appendChild(b);
+      });
+      wrap.set = function (v) { buttons.forEach(function (b) { b.setAttribute("aria-checked", String(b._v === v)); }); };
+      return wrap;
+    }
+
+    function setLand(v) {
+      saved.land = v;
+      landSeg.set(v);
+      view.setEmphasis(null);
+      afterFilter();
+    }
+    var landSeg = segmented("Land layer", [["holdings", "Holdings"], ["landuse", "Land use"], ["woodland", "Woodland"], ["grants", "Grants"], ["none", "Off"]], saved.land, setLand);
+
+    var pinsBox = h("input", { type: "checkbox", checked: saved.pins });
+    var pinLayerSelect = A.select("pinlayer", Object.keys(LAYERS).map(function (k) { return [k, LAYERS[k].label]; }), saved.layer);
+    pinLayerSelect.setAttribute("aria-label", "Colour pins by");
+    pinLayerSelect.disabled = !saved.pins;
+    pinsBox.addEventListener("change", function () {
+      saved.pins = pinsBox.checked;
+      pinLayerSelect.disabled = !saved.pins;
+      drawLegend();
+      view.invalidate();
+    });
+    pinLayerSelect.addEventListener("change", function () {
+      saved.layer = pinLayerSelect.value;
+      drawLegend();
+      view.invalidate();
+    });
+
+    var filterSelect = A.select("landfilter", filterOptions(data, keys), saved.filter);
+    filterSelect.setAttribute("aria-label", "Show land");
+    function setFilter(v) {
+      saved.filter = v;
+      filterSelect.value = v;
+      afterFilter();
+    }
+    filterSelect.addEventListener("change", function () {
+      setFilter(filterSelect.value);
+      fitParcels(data.parcels.filter(parcelShown));
+    });
+
+    var baseSeg = segmented("Base map", [["map", "Map"], ["muted", "Muted"]].concat(aerial ? [["aerial", "Aerial"]] : []), saved.base, function (v) {
+      saved.base = v;
+      view.setBase(v);
+    });
+
+    // Plans: a master switch, and a list to turn each on, fade or align.
+    var plansReg = UI.reg ? UI.reg("plans") : null;
+    var plansState = { list: [], canEdit: false, loaded: false };
+    var plansBox = h("div", { class: "emap-plans-list", hidden: true });
+    var plansOnBox = h("input", { type: "checkbox", checked: saved.plansOn });
+    plansOnBox.addEventListener("change", function () { saved.plansOn = plansOnBox.checked; view.redraw(); });
+    var plansCount = h("span", { class: "emap-count" });
+    var plansBtn = h("button", { type: "button", class: "emap-linkbtn", "aria-expanded": "false", text: "Manage", onclick: function () {
+      plansBox.hidden = !plansBox.hidden;
+      plansBtn.setAttribute("aria-expanded", String(!plansBox.hidden));
+    } });
+
+    var editing = false;
+    function menuButton(text, fn) { return h("button", { type: "button", class: "emap-menu__item", text: text, onclick: fn }); }
+    var editBtn = menuButton("Edit positions", toggleEdit);
+    editBtn.setAttribute("aria-pressed", "false");
+    var editNote = h("p", { class: "emap-muted", hidden: true, text: "Drag a pin to where the property is. Each move is saved and recorded in the property's history." });
+    function toggleEdit() {
+      if (!editing && view.mode) endMode();
+      editing = !editing;
+      view.editing = editing;
+      editBtn.textContent = editing ? "Done editing" : "Edit positions";
+      editBtn.setAttribute("aria-pressed", String(editing));
+      editNote.hidden = !editing;
+      view.redraw();
+    }
+    var missingPostcodes = data.properties.filter(function (p) { return p.lat === null && p.postcode; }).length;
+    var geoBtn = menuButton("Find positions from postcodes", function () {
+      geoBtn.disabled = true;
+      geoBtn.textContent = "Looking up postcodes\u2026";
+      A.api("POST", "geocode", null, {}).then(function (r) {
+        if (r.error) A.toast(r.error);
+        else A.toast(r.updated + " placed from postcodes" + (r.notFound.length ? ", " + r.notFound.length + " postcodes not found" : "") + ".");
+        reload();
+      }).catch(function (e) {
+        A.toast(e.message);
+        geoBtn.disabled = false;
+        geoBtn.textContent = "Find positions from postcodes";
+      });
+    });
+    geoBtn.disabled = !missingPostcodes;
+    var drawBtn = menuButton("Draw a parcel", function () { startDraw(null); });
+
+    var unplaced = data.properties.length - data.placed;
+    var layersBody = h("div", { class: "emap-layers__body", id: "emap-layers-body" },
+      hasLand ? [h("h3", { class: "emap-h", text: "Land" }), landSeg, h("label", { class: "emap-field" }, h("span", { text: "Show" }), filterSelect)] : null,
+      h("h3", { class: "emap-h", text: "On top" }),
+      h("div", { class: "emap-toggle-row" }, h("label", { class: "check" }, pinsBox, "Pins"), pinLayerSelect),
+      plansReg ? h("div", { class: "emap-toggle-row" }, h("label", { class: "check" }, plansOnBox, "Plans", plansCount), plansBtn) : null,
+      plansReg ? plansBox : null,
+      h("h3", { class: "emap-h", text: "Base map" }),
+      baseSeg,
+      data.canPosition || hasLand ? [
+        h("h3", { class: "emap-h", text: "Edit" }),
+        h("div", { class: "emap-menu" },
+          hasLand ? drawBtn : null,
+          data.canPosition ? editBtn : null,
+          data.canPosition && missingPostcodes ? geoBtn : null),
+        editNote,
+      ] : null,
+      !data.canPosition ? h("p", { class: "emap-muted", text: "The properties register has no position fields yet, so pins can't be placed." }) : null,
+      h("p", { class: "emap-muted" }, data.placed + " of " + data.properties.length + " properties on the map." +
+        (unplaced && data.canPosition ? " Search for one by name to put it in place." : "") + " ",
+      hasLand ? h("a", { href: "#/land", text: "Land and woodland" }) : null));
+    var layersToggle = h("button", { type: "button", class: "emap-layers__toggle", "aria-expanded": "true", "aria-controls": "emap-layers-body" }, icon(ICONS.layers), h("span", { text: "Layers" }));
+    var layersBox = h("section", { class: "emap-card emap-layers", "aria-label": "Layers" }, layersToggle, layersBody);
+    if (saved.layersOpen === null) saved.layersOpen = !small;
+    function setLayersOpen(open) {
+      saved.layersOpen = open;
+      layersBox.classList.toggle("is-collapsed", !open);
+      layersToggle.setAttribute("aria-expanded", String(open));
+    }
+    layersToggle.addEventListener("click", function () { setLayersOpen(!saved.layersOpen); });
+    setLayersOpen(saved.layersOpen);
+
+    // ---- Search ------------------------------------------------------------------------
+
+    var searchInput = h("input", {
+      type: "search", class: "emap-search__input", placeholder: "Search properties, tenants, parcels", autocomplete: "off", spellcheck: "false",
+      role: "combobox", "aria-label": "Search the map", "aria-expanded": "false", "aria-controls": "emap-results", "aria-autocomplete": "list",
+    });
+    var results = h("ul", { id: "emap-results", class: "emap-results", role: "listbox", hidden: true });
+    var chip = h("div", { class: "emap-chip", hidden: true });
+    var searchBox = h("div", { class: "emap-card emap-search", role: "search" },
+      h("div", { class: "emap-search__row" }, icon(ICONS.search), searchInput, h("kbd", { class: "emap-kbd", text: "/" })),
+      results, chip);
+
+    function renderChip() {
+      chip.textContent = "";
+      chip.hidden = !saved.filter;
+      if (!saved.filter) return;
+      var opt = filterOptions(data, keys).filter(function (o) { return o[0] === saved.filter; })[0];
+      A.append(chip, [h("span", { text: "Showing " + (opt ? opt[1] : saved.filter) }), h("button", { type: "button", class: "emap-chip__x", "aria-label": "Show all land", onclick: function () { setFilter(""); } }, icon(ICONS.close))]);
+    }
+
+    function norm(s) { return String(s || "").toLowerCase(); }
+    function squash(s) { return norm(s).replace(/\s+/g, ""); }
+    // Make sure something found is drawn: its land layer on, its legend row
+    // and filter not hiding it.
+    function reveal(p) {
+      if (p.rings) {
+        if (saved.land === "none") setLand("holdings");
+        if (!filterMatch(saved.filter, p)) setFilter("");
+        var hid = hiddenLand(), c = landCat(p);
+        if (hid[c]) { delete hid[c]; afterFilter(); }
+      } else {
+        if (!saved.pins) { saved.pins = true; pinsBox.checked = true; pinLayerSelect.disabled = false; drawLegend(); }
+        var ph = hiddenPins(), col = LAYERS[saved.layer].colour(p);
+        if (ph[col]) { delete ph[col]; drawLegend(); }
+      }
+    }
+    var index = [];
+    data.properties.forEach(function (p) {
+      index.push({ type: "Property", label: p.name, sub: [p.tenant, p.postcode].filter(Boolean).join(", ") || KIND_LABELS[p.kind], hay: norm([p.name, p.tenant, p.postcode].join(" ")), exact: [squash(p.postcode)],
+        go: function () { reveal(p); select(p, { fly: true }); } });
+    });
+    data.parcels.forEach(function (p) {
+      index.push({ type: "Parcel", label: p.name, sub: [p.parcelId, p.tenant || p.holdingLabel, haShort(p.hectares)].filter(Boolean).join(", "), hay: norm([p.name, p.parcelId, p.tenant, p.holdingLabel, p.compartment ? "cpt " + p.compartment : ""].join(" ")), exact: [squash(p.parcelId)],
+        go: function () { reveal(p); select(p, { fly: true }); } });
+    });
+    function holdingGo(list, land) {
+      return function () {
+        if (saved.land !== land) setLand(land);
+        var biggest = list.slice().sort(function (a, b) { return (b.hectares || 0) - (a.hectares || 0); })[0];
+        if (biggest) { reveal(biggest); select(biggest); }
+        fitParcels(list);
+      };
+    }
+    keys.tenancies.forEach(function (t) {
+      index.push({ type: "Holding", label: t.name, sub: haShort(t.ha) + " in " + t.parcels.length + " parcel" + (t.parcels.length === 1 ? "" : "s") + (t.live ? "" : ", ended"), hay: norm(t.name), exact: [], go: holdingGo(t.parcels, "holdings") });
+    });
+    keys.unlinked.forEach(function (u) {
+      index.push({ type: "Holding", label: u.name, sub: haShort(u.ha) + ", from the plan", hay: norm(u.name), exact: [], go: holdingGo(u.parcels, "holdings") });
+    });
+    Object.keys(data.tenancies).forEach(function (id) {
+      var t = data.tenancies[id];
+      if (keys.byTenancy[id] || !t.tenant || !t.property || !byId[t.property]) return;
+      var prop = byId[t.property];
+      index.push({ type: "Tenant", label: t.tenant, sub: t.propertyName || "", hay: norm(t.tenant + " " + (t.propertyName || "")), exact: [], go: function () { reveal(prop); select(prop, { fly: true }); } });
+    });
+    keys.grants.forEach(function (g) {
+      index.push({ type: "Grant", label: g.name, sub: haShort(g.ha), hay: norm(g.name), exact: [], go: function () {
+        if (saved.land !== "grants") setLand("grants");
+        setFilter("grant:" + g.id);
+        fitParcels(data.parcels.filter(parcelShown));
+      } });
+    });
+
+    var found = [], active = -1;
+    function rank(q) {
+      var sq = q.replace(/\s+/g, "");
+      var out = [];
+      index.forEach(function (e) {
+        var l = norm(e.label), score = -1;
+        if (e.exact.indexOf(sq) >= 0 && sq) score = 0;
+        else if (l.indexOf(q) === 0) score = 1;
+        else if (l.indexOf(" " + q) >= 0) score = 2;
+        else if (e.hay.indexOf(q) >= 0) score = 3;
+        if (score >= 0) out.push({ e: e, s: score });
+      });
+      out.sort(function (a, b) { return a.s - b.s || a.e.label.length - b.e.label.length || a.e.label.localeCompare(b.e.label); });
+      return out.slice(0, 8).map(function (x) { return x.e; });
+    }
+    function showResults() {
+      var q = norm(searchInput.value).trim();
+      found = q ? rank(q) : [];
+      active = found.length ? 0 : -1;
+      results.textContent = "";
+      if (q && !found.length) results.appendChild(h("li", { class: "emap-results__none", text: "Nothing matches." }));
+      found.forEach(function (e, i) {
+        var li = h("li", { id: "emap-opt-" + i, class: "emap-results__item", role: "option", "aria-selected": String(i === active) },
+          h("span", { class: "emap-results__type", text: e.type }),
+          h("span", { class: "emap-results__label", text: e.label }),
+          e.sub ? h("span", { class: "emap-results__sub", text: e.sub }) : null);
+        li.addEventListener("mousedown", function (ev) { ev.preventDefault(); choose(i); });
+        li.addEventListener("pointermove", function () { if (active !== i) { active = i; markActive(); } });
+        results.appendChild(li);
+      });
+      results.hidden = !q;
+      searchInput.setAttribute("aria-expanded", String(!results.hidden));
+      markActive();
+    }
+    function markActive() {
+      [].forEach.call(results.children, function (li, i) { if (li.id) li.setAttribute("aria-selected", String(i === active)); });
+      if (active >= 0) searchInput.setAttribute("aria-activedescendant", "emap-opt-" + active);
+      else searchInput.removeAttribute("aria-activedescendant");
+    }
+    function closeResults() {
+      results.hidden = true;
+      searchInput.setAttribute("aria-expanded", "false");
+    }
+    function choose(i) {
+      var e = found[i];
+      if (!e) return;
+      searchInput.value = e.label;
+      closeResults();
+      if (isSmall()) searchInput.blur();
+      e.go();
+    }
+    searchInput.addEventListener("input", showResults);
+    searchInput.addEventListener("focus", function () { if (searchInput.value) showResults(); });
+    searchInput.addEventListener("blur", function () { setTimeout(closeResults, 120); });
+    searchInput.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown" && found.length) { e.preventDefault(); active = (active + 1) % found.length; markActive(); }
+      else if (e.key === "ArrowUp" && found.length) { e.preventDefault(); active = (active - 1 + found.length) % found.length; markActive(); }
+      else if (e.key === "Enter") {
+        e.preventDefault();
+        if (!found.length) showResults();
+        if (found.length) choose(Math.max(0, active));
+        else if (searchInput.value.trim()) A.toast("Nothing matches \u201c" + searchInput.value.trim() + "\u201d.");
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!results.hidden) closeResults();
+        else { searchInput.value = ""; searchInput.blur(); view.el.focus({ preventScroll: true }); }
+      }
+    });
+
+    // ---- Tools ----------------------------------------------------------------------------
+
+    function toolButton(name, ic, fn, pressed) {
+      var b = h("button", { type: "button", class: "emap-btn", "aria-label": name, title: name, onclick: fn }, icon(ic));
+      if (pressed !== undefined) b.setAttribute("aria-pressed", String(pressed));
+      return b;
+    }
+    var measureLineBtn = toolButton("Measure distance", ICONS.ruler, function () { toggleMeasure("line"); }, false);
+    var measureAreaBtn = toolButton("Measure area", ICONS.area, function () { toggleMeasure("area"); }, false);
+    var fullBtn = toolButton("Full screen", ICONS.full, toggleFull);
+    var exportBtn = toolButton("Save a picture of this view (PNG)", ICONS.picture, exportPicture);
+    // Zoom and fit down the right; the other tools in a small dock along
+    // the bottom.
+    var tools = h("div", { class: "emap-tools" },
+      h("div", { class: "emap-tools__group" },
+        toolButton("Zoom in (+)", ICONS.plus, function () { view.zoomBy(1); }),
+        toolButton("Zoom out (\u2212)", ICONS.minus, function () { view.zoomBy(-1); })),
+      h("div", { class: "emap-tools__group" },
+        toolButton("Fit the estate", ICONS.fit, function () { fitEstate(true); })));
+    var dock = h("div", { class: "emap-dock", role: "toolbar", "aria-label": "Map tools" },
+      measureLineBtn, measureAreaBtn,
+      h("span", { class: "emap-dock__rule", "aria-hidden": "true" }),
+      fullBtn, exportBtn,
+      toolButton("Print", ICONS.print, function () { printMap(); }));
+
+    // Measuring.
+    var measureText = h("b", { class: "emap-measure__value" });
+    var measureHelp = h("span", { class: "emap-measure__help" });
+    var measureCard = h("div", { class: "emap-card emap-measure", hidden: true, role: "status" },
+      measureText, measureHelp,
+      h("button", { type: "button", class: "emap-linkbtn", text: "Clear", onclick: function () { if (view.measure) { view.measure.pts = []; view.measure.done = false; view.redraw(); view.measureChanged(); } } }),
+      h("button", { type: "button", class: "emap-linkbtn", text: "Done", onclick: function () { toggleMeasure(null); } }));
+    function toggleMeasure(kind) {
+      var cur = view.mode === "measure-line" ? "line" : view.mode === "measure-area" ? "area" : null;
+      if (view.mode && !cur) return A.toast("Finish or cancel what you are doing first.");
+      if (cur) view.endMeasure();
+      if (kind && kind !== cur) view.startMeasure(kind);
+      measureLineBtn.setAttribute("aria-pressed", String(view.mode === "measure-line"));
+      measureAreaBtn.setAttribute("aria-pressed", String(view.mode === "measure-area"));
+      if (view.mode) view.el.focus({ preventScroll: true });
+    }
+    function renderMeasure(r) {
+      measureCard.hidden = !r;
+      if (!r) return;
+      if (r.kind === "area") measureText.textContent = r.hectares ? ha(r.hectares) + ", " + distanceText(r.metres) + " round" : "Area";
+      else measureText.textContent = r.metres ? distanceText(r.metres) : "Distance";
+      measureHelp.textContent = r.done ? "Click the map to start again." : r.points ? "Click to add a point. Double-click to finish." : "Click the map to start measuring.";
+    }
+
+    // Full screen: the whole map page, or failing that, a fixed layer.
+    function toggleFull() {
+      if (document.fullscreenElement) return document.exitFullscreen();
+      if (root.requestFullscreen) {
+        root.requestFullscreen().catch(function () { root.classList.toggle("is-full"); syncFull(); });
+      } else {
+        root.classList.toggle("is-full");
+        syncFull();
+      }
+    }
+    function syncFull() {
+      var on = Boolean(document.fullscreenElement) || root.classList.contains("is-full");
+      fullBtn.textContent = "";
+      fullBtn.appendChild(icon(on ? ICONS.unfull : ICONS.full));
+      fullBtn.setAttribute("aria-label", on ? "Leave full screen" : "Full screen");
+      fullBtn.title = fullBtn.getAttribute("aria-label");
+    }
+    function onFullChange() {
+      if (!document.body.contains(root)) return document.removeEventListener("fullscreenchange", onFullChange);
+      syncFull();
+    }
+    document.addEventListener("fullscreenchange", onFullChange);
+
+    function exportPicture() {
+      exportBtn.disabled = true;
+      A.toast("Making the picture\u2026");
+      var today = A.todayIso ? A.todayIso() : new Date().toISOString().slice(0, 10);
+      view.exportPng({ title: "Witherslack Hall Estate", subtitle: (hasLand && saved.land !== "none" ? LAND_LAYERS[saved.land].label : "Estate") + " map, " + A.date(today) }).then(function (r) {
+        var url = URL.createObjectURL(r.blob);
+        var a = h("a", { href: url, download: "estate-map-" + today + ".png" });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+        A.toast(r.tiles ? "Picture saved." : "Picture saved without the base map: its tiles could not be copied. The land, plans and pins are in it.");
+      }).catch(function (e) { A.toast(e.message); }).then(function () { exportBtn.disabled = false; });
+    }
+
+    function printMap() {
+      // The admin CSP blocks inline style elements, so the header is hidden
+      // directly for the print and put back afterwards; map.css hides the
+      // map's own panels when printing.
+      var top = document.querySelector("header.top");
+      var was = top ? top.style.display : "";
+      if (top) top.style.display = "none";
+      root.classList.add("is-printing");
+      function restore() {
+        if (top) top.style.display = was;
+        root.classList.remove("is-printing");
+        window.removeEventListener("afterprint", restore);
+      }
+      window.addEventListener("afterprint", restore);
+      window.print();
+      // Some browsers block in print(); others return at once and fire afterprint later.
+      setTimeout(restore, 1000);
+    }
+
+    // ---- Moving pins --------------------------------------------------------------------
+
+    var placedIds = {};
+    data.properties.forEach(function (p) { if (p.lat !== null) placedIds[p.id] = true; });
     function move(p, pos) {
       A.api("POST", "mapmove", null, { id: p.id, lat: pos.lat, lng: pos.lng }).then(function (r) {
         p.lat = r.lat;
@@ -1666,9 +3178,6 @@
         view.redraw();
       });
     }
-    var placedIds = {};
-    data.properties.forEach(function (p) { if (p.lat !== null) placedIds[p.id] = true; });
-
     function placeAtCentre(p) {
       var c = view.centre();
       move(p, { lat: c.lat, lng: c.lng });
@@ -1684,13 +3193,14 @@
       view.draft = null;
       view.align = null;
       draftInfo = null;
-      view.el.style.cursor = "grab";
+      view.el.classList.remove("is-crosshair");
       drawBtn.disabled = false;
-      view.redraw();
+      view.invalidate();
     }
     function cancelMode() {
       endMode();
-      select(selectedId ? byId[selectedId] : null);
+      var p = selectedId ? byId[selectedId] : null;
+      if (p) select(p); else closeDrawer();
     }
 
     // Corners closer than 3 pixels (the two clicks of a double-click) are one.
@@ -1716,14 +3226,13 @@
     }
 
     function modePanel(title, help, buttons) {
-      var info = h("p", { class: "small" });
+      var info = h("p", { class: "emap-figline" });
       draftInfo = function () {
         var n = view.draft ? view.draft.rings.reduce(function (s, r) { return s + r.length; }, 0) : 0;
         info.textContent = n + " corner" + (n === 1 ? "" : "s") + (n >= 3 ? ", about " + ha(draftHectares()) : "") + ".";
       };
       draftInfo();
-      panel.textContent = "";
-      A.append(panel, [h("h2", { text: title }), h("p", { class: "small muted", text: help }), info, h("p", null, buttons)]);
+      fillPanel([h("p", { class: "emap-eyebrow", text: "Drawing" }), h("h2", { class: "emap-title", text: title }), h("p", { class: "emap-muted", text: help }), info, h("div", { class: "emap-actions" }, buttons)], "mode");
     }
 
     function startDraw(target) {
@@ -1731,15 +3240,16 @@
       if (editing) toggleEdit();
       view.mode = "draw";
       view.draft = { rings: [[]], ringsPerPolygon: [1], target: target ? target.id : null };
-      view.el.style.cursor = "crosshair";
+      view.el.classList.add("is-crosshair");
       drawBtn.disabled = true;
       modePanel(target ? "Draw the boundary of " + target.name : "Draw a parcel",
         "Click on the map at each corner. Double-click, click the first corner, or press Finish to close the shape. Drag to move the map as usual. Escape cancels.",
         [
-          h("button", { type: "button", text: "Finish", onclick: finishDraw }), " ",
-          h("button", { type: "button", class: "secondary", text: "Undo last corner", onclick: function () { view.draft.rings[0].pop(); view.drawEdit(); draftInfo(); } }), " ",
-          h("button", { type: "button", class: "secondary", text: "Cancel", onclick: cancelMode }),
+          smallButton("Finish", finishDraw, true),
+          smallButton("Undo last corner", function () { view.draft.rings[0].pop(); view.drawEdit(); draftInfo(); }),
+          smallButton("Cancel", cancelMode),
         ]);
+      if (isSmall()) setLayersOpen(false);
       view.redraw();
     }
 
@@ -1768,15 +3278,15 @@
       A.api("GET", "list", { reg: "tenancies" }).then(function (r) {
         r.records.forEach(function (t) { tenancy.appendChild(h("option", { value: t.id, text: t._title + (t._property ? ", " + t._property : "") + (t.status === "ended" ? " (ended)" : "") })); });
       }).catch(function () {});
-      var f = h("form", null,
+      var f = h("form", { class: "emap-form" },
         A.field("Name *", h("input", { name: "name", required: true, placeholder: "Low Meadow" })),
         A.field("Land use", A.select("landUse", [["", "-"]].concat(Object.keys(USE_LABELS).map(function (u) { return [u, USE_LABELS[u]]; })), "")),
         A.field("Let under", tenancy),
         A.field("Compartment", h("input", { name: "compartment", placeholder: "Woodland only, e.g. 18" })),
         h("label", { class: "check" }, h("input", { type: "checkbox", name: "inHand" }), "In hand"),
-        h("br"),
-        h("button", { type: "submit", text: "Save parcel" }), " ",
-        h("button", { type: "button", class: "secondary", text: "Cancel", onclick: cancelMode }),
+        h("div", { class: "emap-actions" },
+          h("button", { type: "submit", class: "emap-action is-primary", text: "Save parcel" }),
+          smallButton("Cancel", cancelMode)),
         err);
       A.submitter(f, err, function () {
         var body = {
@@ -1796,8 +3306,7 @@
         });
       });
       draftInfo = null;
-      panel.textContent = "";
-      A.append(panel, [h("h2", { text: "New parcel" }), h("p", { class: "small", text: "About " + ha(area) + ". Add the RPA parcel id, grants and woodland details on the record afterwards." }), f]);
+      fillPanel([h("p", { class: "emap-eyebrow", text: "New parcel" }), h("h2", { class: "emap-title", text: "About " + ha(area) }), h("p", { class: "emap-muted", text: "Add the RPA parcel id, grants and woodland details on the record afterwards." }), f], "mode");
       f.elements.name.focus();
     }
 
@@ -1806,12 +3315,11 @@
       if (editing) toggleEdit();
       view.mode = "edit";
       view.draft = { id: p.id, rings: p.rings.map(function (r) { return r.map(function (pt) { return pt.slice(); }); }), ringsPerPolygon: p.ringsPerPolygon.slice() };
-      view.el.style.cursor = "grab";
       drawBtn.disabled = true;
       modePanel("Edit the shape of " + p.name,
         "Drag a corner to move it. Drag the small handle on an edge to add a corner. Double-click a corner to remove it. Escape cancels.",
         [
-          h("button", { type: "button", text: "Save shape", onclick: function () {
+          smallButton("Save shape", function () {
             var d = view.draft;
             var geometry = JSON.stringify(ringsToGeometry(d.rings, d.ringsPerPolygon));
             A.api("PATCH", "item", { reg: "parcels", id: p.id }, { geometry: geometry }).then(function (r) {
@@ -1820,124 +3328,34 @@
               endMode();
               reload();
             }).catch(function (e) { A.toast(e.message); });
-          } }), " ",
-          h("button", { type: "button", class: "secondary", text: "Cancel", onclick: cancelMode }),
+          }, true),
+          smallButton("Cancel", cancelMode),
         ]);
-      view.redraw();
+      view.invalidate();
     }
 
+    // Escape steps back: the search list, then a drawing or alignment, then
+    // a measurement, then the drawer. "/" jumps to the search box.
     function onKey(e) {
-      if (!document.body.contains(view.el)) { document.removeEventListener("keydown", onKey); return; }
-      if (e.key === "Escape" && view.mode) { e.preventDefault(); cancelMode(); }
+      if (!document.body.contains(root)) { document.removeEventListener("keydown", onKey); return; }
+      var t = e.target;
+      var typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        searchInput.focus();
+        searchInput.select();
+        return;
+      }
+      // Escape in a form field still cancels a drawing; otherwise the field keeps it.
+      if (e.key !== "Escape" || (typing && t !== searchInput && !view.mode)) return;
+      if (view.mode === "measure-line" || view.mode === "measure-area") { e.preventDefault(); toggleMeasure(null); return; }
+      if (view.mode) { e.preventDefault(); cancelMode(); return; }
+      if (drawerKind) { e.preventDefault(); closeAll(); view.el.focus({ preventScroll: true }); return; }
+      if (root.classList.contains("is-full")) { root.classList.remove("is-full"); syncFull(); }
     }
     document.addEventListener("keydown", onKey);
-
-    // ---- Controls above the map ---------------------------------------------
-
-    function drawLegend() {
-      legendBox.textContent = "";
-      A.append(legendBox, [legend(saved.layer), hasLand ? landLegend(saved.land, data, keys) : null]);
-    }
-
-    var layerSelect = A.select("layer", Object.keys(LAYERS).map(function (k) { return [k, LAYERS[k].label]; }), saved.layer);
-    layerSelect.addEventListener("change", function () {
-      saved.layer = layerSelect.value;
-      drawLegend();
-      view.redraw();
-    });
-    var landSelect = A.select("land", Object.keys(LAND_LAYERS).map(function (k) { return [k, LAND_LAYERS[k].label]; }), saved.land);
-    landSelect.addEventListener("change", function () {
-      saved.land = landSelect.value;
-      drawLegend();
-      view.redraw();
-    });
-    var filterSelect = A.select("landfilter", filterOptions(data, keys), saved.filter);
-    function setFilter(v) {
-      saved.filter = v;
-      filterSelect.value = v;
-      updateReadout();
-      view.redraw();
-    }
-    filterSelect.addEventListener("change", function () {
-      setFilter(filterSelect.value);
-      fitParcels(data.parcels.filter(parcelShown));
-    });
-    drawLegend();
-
-    var kindInputs = {};
-    var kindBoxes = Object.keys(KIND_LABELS).map(function (k) {
-      var box = kindInputs[k] = h("input", { type: "checkbox", checked: kinds[k] !== false, onchange: function () { kinds[k] = box.checked; view.redraw(); } });
-      return css(h("label", { class: "small" }, box, " " + KIND_LABELS[k]), { marginRight: "14px", whiteSpace: "nowrap", display: "inline-flex", gap: "4px", alignItems: "center" });
-    });
-
-    var listId = "estate-map-names";
-    var search = h("input", { type: "search", placeholder: "Find a property, parcel or postcode", list: listId, "aria-label": "Find a property or parcel" });
-    var names = h("datalist", { id: listId }, data.properties.concat(data.parcels).map(function (p) { return h("option", { value: p.name }); }));
-    function find() {
-      var q = search.value.trim().toLowerCase();
-      if (!q) return;
-      var all = data.properties.concat(data.parcels);
-      var hit = all.filter(function (p) { return p.name.toLowerCase() === q; })[0] ||
-        all.filter(function (p) {
-          return p.name.toLowerCase().indexOf(q) >= 0 ||
-            String(p.postcode || "").toLowerCase().replace(/\s/g, "") === q.replace(/\s/g, "") ||
-            String(p.parcelId || "").toLowerCase().replace(/\s/g, "") === q.replace(/\s/g, "");
-        })[0];
-      if (!hit) return A.toast("Nothing matches \u201c" + search.value.trim() + "\u201d.");
-      if (hit.rings) {
-        // A parcel hidden by the land filter or layer is shown again when found.
-        if (!parcelShown(hit)) setFilter("");
-        if (saved.land === "none") { saved.land = "landuse"; landSelect.value = "landuse"; drawLegend(); }
-        if (hit.rings.length) fitParcels([hit]);
-        return select(hit);
-      }
-      // A property hidden by the kind filters is shown again when found.
-      if (kinds[hit.kind] === false) { kinds[hit.kind] = true; if (kindInputs[hit.kind]) kindInputs[hit.kind].checked = true; }
-      if (hit.lat !== null) view.setView(hit.lat, hit.lng, Math.max(view.z, 16));
-      select(hit);
-    }
-    search.addEventListener("change", find);
-    search.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); find(); } });
-
-    var editing = false;
-    var editBtn = h("button", { type: "button", class: "secondary", "aria-pressed": "false", text: "Edit positions", onclick: toggleEdit });
-    var editNote = h("p", { class: "small muted", hidden: true, text: "Drag a pin to where the property is. Each move is saved and recorded in the property's history." });
-    function toggleEdit() {
-      if (!editing && view.mode) endMode();
-      editing = !editing;
-      view.editing = editing;
-      editBtn.textContent = editing ? "Done editing" : "Edit positions";
-      editBtn.setAttribute("aria-pressed", String(editing));
-      editNote.hidden = !editing;
-      view.redraw();
-    }
-
-    var missingPostcodes = data.properties.filter(function (p) { return p.lat === null && p.postcode; }).length;
-    var geoBtn = h("button", { type: "button", class: "secondary", text: "Find positions from postcodes", disabled: !missingPostcodes || null, onclick: function () {
-      geoBtn.disabled = true;
-      geoBtn.textContent = "Looking up postcodes…";
-      A.api("POST", "geocode", null, {}).then(function (r) {
-        if (r.error) A.toast(r.error);
-        else A.toast(r.updated + " placed from postcodes" + (r.notFound.length ? ", " + r.notFound.length + " postcodes not found" : "") + ".");
-        reload();
-      }).catch(function (e) {
-        A.toast(e.message);
-        geoBtn.disabled = false;
-        geoBtn.textContent = "Find positions from postcodes";
-      });
-    } });
-
-    var drawBtn = h("button", { type: "button", class: "secondary", text: "Draw a parcel", onclick: function () { startDraw(null); } });
-
     // ---- Plan overlays ------------------------------------------------------
 
-    var plansReg = UI.reg ? UI.reg("plans") : null;
-    var plansState = { list: [], canEdit: false, loaded: false };
-    var plansBox = css(h("div", { class: "panel", hidden: true }), { margin: "8px 0", padding: "12px 14px" });
-    var plansBtn = h("button", { type: "button", class: "secondary", "aria-expanded": "false", text: "Plans", onclick: function () {
-      plansBox.hidden = !plansBox.hidden;
-      plansBtn.setAttribute("aria-expanded", String(!plansBox.hidden));
-    } });
 
     function planPrefs(plan) {
       return saved.plans[plan.id] || (saved.plans[plan.id] = { shown: plan.visible, opacity: plan.opacity });
@@ -1961,7 +3379,7 @@
       });
       plansState.list = list;
       view.plans = list;
-      plansBtn.textContent = "Plans" + (list.length ? " (" + list.length + ")" : "");
+      plansCount.textContent = list.length ? " (" + list.length + ")" : "";
       renderPlans();
       view.redraw();
     }
@@ -2024,30 +3442,28 @@
           view.redraw();
         } });
         var range = h("input", { type: "range", min: "0", max: "1", step: "0.05", value: String(plan.opacity), "aria-label": "Opacity of " + plan.title });
-        css(range, { width: "140px", verticalAlign: "middle" });
         range.addEventListener("input", function () {
           plan.opacity = Number(range.value);
           view.drawPlans();
         });
         range.addEventListener("change", function () { keepPrefs(plan); });
         var warn = plan.rmsMetres !== null && plan.rmsMetres > 15;
-        return css(h("div", null,
-          css(h("label", { class: "check" }, box, " ", h("b", { text: plan.title }), plan.drawing ? h("span", { class: "muted", text: " " + plan.drawing }) : null), { marginRight: "12px" }),
-          css(h("label", { class: "small" }, "Opacity ", range), { marginRight: "12px", whiteSpace: "nowrap" }),
+        return h("div", { class: "emap-plan-row" },
+          h("label", { class: "check" }, box, h("span", null, h("b", { text: plan.title }), plan.drawing ? h("span", { class: "emap-muted", text: " " + plan.drawing }) : null)),
+          h("label", { class: "emap-range" }, h("span", { text: "Opacity" }), range),
           h("button", { type: "button", class: "link", text: "Show it", onclick: function () {
             plan.shown = true; box.checked = true; loadPlanImage(plan); keepPrefs(plan);
-            view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }));
+            if (!saved.plansOn) { saved.plansOn = true; plansOnBox.checked = true; }
+            view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }), { pad: pad() });
           } }), " ",
           plansState.canEdit && plan.document ? h("button", { type: "button", class: "link", text: "Align plan", onclick: function () { box.checked = true; startAlign(plan); } }) : null, " ",
           h("a", { class: "small", href: "#/reg/plans/" + encodeURIComponent(plan.id), text: "Record" }),
-          h("div", { class: "small " + (warn ? "error" : "muted"), text: plan.document ? fitText(plan) + (warn ? " Check the pins." : "") : "No image attached yet." }),
-          plan._error ? h("div", { class: "small error", text: plan._error }) : null),
-        { padding: "6px 0", borderBottom: "1px solid #E7E3DD" });
+          h("div", { class: "emap-muted" + (warn ? " error" : ""), text: plan.document ? fitText(plan) + (warn ? " Check the pins." : "") : "No image attached yet." }),
+          plan._error ? h("div", { class: "small error", text: plan._error }) : null);
       });
       A.append(plansBox, [
-        h("h3", { text: "Plans on the map" }),
-        rows.length ? rows : h("p", { class: "small muted", text: "No plans yet. Add a scanned or photographed estate plan to see it over the map and trace parcels from it." }),
-        plansState.canEdit ? css(h("p", null, h("button", { type: "button", class: "secondary", text: "Add plan", onclick: addPlanForm })), { margin: "10px 0 0" }) : null,
+        rows.length ? rows : h("p", { class: "emap-muted", text: "No plans yet. Add a scanned or photographed estate plan to see it over the map and trace parcels from it." }),
+        plansState.canEdit ? h("div", { class: "emap-actions" }, smallButton("Add plan", addPlanForm)) : null,
       ]);
     }
 
@@ -2068,7 +3484,7 @@
       loadPlanImage(plan);
       view.mode = "align";
       view.align = { plan: plan, points: plan.controlPoints.map(function (p) { return { px: p.px, py: p.py, lat: p.lat, lng: p.lng }; }), pending: null };
-      view.el.style.cursor = "crosshair";
+      view.el.classList.add("is-crosshair");
       drawBtn.disabled = true;
       renderAlign();
       view.redraw();
@@ -2099,7 +3515,6 @@
       if (!a) return;
       var fit = fitPlan(a.points);
       draftInfo = null;
-      panel.textContent = "";
       var step = a.pending
         ? "Now click the same spot on the map underneath."
         : "Click a spot on the plan you can also find on the map, such as a building corner, a wall junction or a gate. Then click where it really is on the map.";
@@ -2117,17 +3532,18 @@
         return h("li", null, res ? "Out by " + res + " " : "Pinned ",
           a.points.length > 3 ? h("button", { type: "button", class: "link", text: "Remove", onclick: function () { a.points.splice(i, 1); renderAlign(); view.redraw(); } }) : null);
       }));
-      A.append(panel, [
-        h("h2", { text: "Align " + a.plan.title }),
-        h("p", { class: "small muted", text: "Each numbered circle is a pin on the map; the square is the same spot on the plan. Drag a circle to move it, double-click it to remove it. Drag the map to move around as usual. Escape cancels." }),
+      fillPanel([
+        h("p", { class: "emap-eyebrow", text: "Aligning a plan" }),
+        h("h2", { class: "emap-title", text: a.plan.title }),
+        h("p", { class: "emap-muted", text: "Each numbered circle is a pin on the map; the square is the same spot on the plan. Drag a circle to move it, double-click it to remove it. Drag the map to move around as usual. Escape cancels." }),
         h("p", { class: "small" }, h("b", { text: step })),
         summary,
         list,
-        h("p", null,
-          h("button", { type: "button", text: "Save pins", disabled: !fit || null, onclick: saveAlign }), " ",
-          a.pending ? [h("button", { type: "button", class: "secondary", text: "Drop this pin", onclick: function () { a.pending = null; renderAlign(); view.redraw(); } }), " "] : null,
-          h("button", { type: "button", class: "secondary", text: "Cancel", onclick: cancelMode })),
-      ]);
+        h("div", { class: "emap-actions" },
+          h("button", { type: "button", class: "emap-action is-primary", text: "Save pins", disabled: !fit || null, onclick: saveAlign }),
+          a.pending ? smallButton("Drop this pin", function () { a.pending = null; renderAlign(); view.redraw(); }) : null,
+          smallButton("Cancel", cancelMode)),
+      ], "mode");
     }
 
     function saveAlign() {
@@ -2139,7 +3555,7 @@
         A.toast("Pins saved for " + plan.title + ".");
         endMode();
         renderPlans();
-        select(selectedId ? byId[selectedId] : null);
+        cancelMode();
       }).catch(function (e) { A.toast(e.message); });
     }
 
@@ -2203,10 +3619,10 @@
       var clickMode = null;
       var file = h("input", { type: "file", name: "file", accept: "image/jpeg,image/png", required: true });
       var how = A.select("how", [["grid", "Printed map centre and scale"], ["view", "Fit to the map as it is now"]], "grid");
-      var preview = css(h("div"), { position: "relative", margin: "8px 0", cursor: "crosshair", display: "none" });
-      var previewImg = css(h("img", { alt: "The plan" }), { display: "block", width: "100%", height: "auto" });
+      var preview = css(h("div", { class: "emap-preview" }), { display: "none" });
+      var previewImg = h("img", { alt: "The plan", class: "emap-preview__img" });
       preview.appendChild(previewImg);
-      var markLayer = css(h("div"), { position: "absolute", left: "0", top: "0", right: "0", bottom: "0", pointerEvents: "none" });
+      var markLayer = h("div", { class: "emap-preview__marks" });
       preview.appendChild(markLayer);
       var clickHelp = h("p", { class: "small muted" });
       var mpp = h("input", { name: "mpp", inputmode: "decimal", placeholder: "0.5" });
@@ -2214,9 +3630,9 @@
       var gridBox = h("div", null,
         A.field("Map centre, easting", h("input", { name: "easting", inputmode: "numeric", placeholder: "345860" })),
         A.field("Map centre, northing", h("input", { name: "northing", inputmode: "numeric", placeholder: "484758" })),
-        h("p", null,
-          h("button", { type: "button", class: "secondary", text: "Mark the centre on the image", onclick: function () { setClick("centre"); } }), " ",
-          h("button", { type: "button", class: "secondary", text: "Measure the scale bar", onclick: function () { marks.bar = []; setClick("bar"); } })),
+        h("div", { class: "emap-actions" },
+          smallButton("Mark the centre on the image", function () { setClick("centre"); }),
+          smallButton("Measure the scale bar", function () { marks.bar = []; setClick("bar"); })),
         A.field("Scale bar length, metres", barMetres),
         A.field("Metres per image pixel", mpp),
         h("p", { class: "small muted", text: "Use the grid reference printed as the map centre, and either the scale bar (click both ends of a known length) or metres per pixel. North is taken as up the image. Pins can be added to correct it afterwards." }));
@@ -2227,9 +3643,8 @@
         return [((e.clientX - r.left) / r.width) * img.width, ((e.clientY - r.top) / r.height) * img.height];
       }
       function dot(pt, colour) {
-        return css(h("span"), {
-          position: "absolute", left: (pt[0] / img.width) * 100 + "%", top: (pt[1] / img.height) * 100 + "%",
-          width: "10px", height: "10px", marginLeft: "-5px", marginTop: "-5px", borderRadius: "50%", background: colour, border: "2px solid #fff", boxShadow: "0 0 0 1px #111",
+        return css(h("span", { class: "emap-preview__dot" }), {
+          left: (pt[0] / img.width) * 100 + "%", top: (pt[1] / img.height) * 100 + "%", background: colour,
         });
       }
       function drawMarks() {
@@ -2306,16 +3721,17 @@
         });
       }
 
-      var f = h("form", null,
+      var f = h("form", { class: "emap-form" },
         A.field("Image (JPEG or PNG) *", file),
         preview, clickHelp,
         A.field("Title *", h("input", { name: "title", required: true, placeholder: "Tenancy plan" })),
-        A.field("Drawing number", h("input", { name: "drawing", placeholder: "KE84-19-01" })),
+        A.field("Drawing number", h("input", { name: "drawing", placeholder: "AB12-34-01" })),
         A.field("Plan date", h("input", { name: "planDate", type: "date" })),
         A.field("Place it by", how),
         gridBox,
-        h("button", { type: "submit", text: "Add plan" }), " ",
-        h("button", { type: "button", class: "secondary", text: "Cancel", onclick: function () { select(selectedId ? byId[selectedId] : null); } }),
+        h("div", { class: "emap-actions" },
+          h("button", { type: "submit", class: "emap-action is-primary", text: "Add plan" }),
+          smallButton("Cancel", function () { cancelMode(); })),
         err);
 
       A.submitter(f, err, function () {
@@ -2351,90 +3767,80 @@
           }
           plansBox.hidden = false;
           plansBtn.setAttribute("aria-expanded", "true");
-          if (how.value === "grid") view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }));
+          if (!saved.plansOn) { saved.plansOn = true; plansOnBox.checked = true; }
+          if (how.value === "grid") view.fit(plan.corners.map(function (c) { return [c.lat, c.lng]; }), { pad: pad() });
           A.toast("Plan added. Now pin it: click a spot on the plan, then the same spot on the map.");
           startAlign(plan);
         });
       });
       draftInfo = null;
-      panel.textContent = "";
-      A.append(panel, [h("h2", { text: "Add a plan" }), h("p", { class: "small muted", text: "A scanned or photographed estate plan, laid over the map so parcels can be traced from it." }), f]);
+      fillPanel([h("p", { class: "emap-eyebrow", text: "Plans" }), h("h2", { class: "emap-title", text: "Add a plan" }), h("p", { class: "emap-muted", text: "A scanned or photographed estate plan, laid over the map so parcels can be traced from it." }), f], "mode");
     }
 
-    var unplaced = data.properties.length - data.placed;
-    var tools = h("div", null,
-      UI.tabs("map"),
-      css(h("div", { class: "row" },
-        A.field("Colour pins by", layerSelect),
-        hasLand ? A.field("Colour land by", landSelect) : null,
-        hasLand ? A.field("Show land", filterSelect) : null,
-        A.field("Find", h("span", null, search, names))), { alignItems: "flex-end", gap: "12px", flexWrap: "wrap" }),
-      css(h("p", null,
-        data.canPosition ? [editBtn, " ", geoBtn, " "] : null,
-        hasLand ? [drawBtn, " ", h("a", { class: "button secondary", href: "#/land", text: "Land and woodland" }), " "] : null,
-        plansReg ? plansBtn : null), { margin: "8px 0" }),
-      plansReg ? plansBox : null,
-      h("div", null, kindBoxes),
-      editNote,
-      !data.canPosition ? h("p", { class: "info-box", text: "The properties register has no position fields yet, so pins can't be placed." }) : null,
-      unplaced && data.canPosition
-        ? h("p", { class: "small muted", text: unplaced + " not on the map yet. " + (missingPostcodes ? "Use \u201cFind positions from postcodes\u201d, or find one by name and put it in place." : "Find one by name and put it in place.") })
-        : null);
-    var printBtn = h("button", { type: "button", class: "secondary", text: "Print", onclick: function () { printMap([tools, printBtn]); } });
 
-    A.show(
-      h("div", { class: "bar" }, h("h1", { text: "Estate map" }),
-        h("span", null, h("span", { class: "muted", text: data.placed + " of " + data.properties.length + " on the map " }), printBtn)),
-      tools,
-      legendBox,
-      hasLand ? readout : null,
-      css(h("div", null, css(h("div", null, view.el), { flex: "1 1 420px", minWidth: "0" }), panel), { display: "flex", gap: "16px", flexWrap: "wrap", alignItems: "flex-start", marginTop: "10px" }));
+    // ---- Putting it together ----------------------------------------------------
 
     function parcelPoints(list) {
       var pts = [];
       list.forEach(function (p) { (p.rings || []).forEach(function (r) { r.forEach(function (pt) { pts.push(pt); }); }); });
       return pts;
     }
-    function fitParcels(list) {
+    function fitParcels(list, animate) {
       var pts = parcelPoints(list);
-      if (pts.length) view.fit(pts);
+      if (pts.length) view.fit(pts, { pad: pad(), animate: animate });
+    }
+    // The estate, not every pin: a house let elsewhere (miles away) would
+    // otherwise zoom the map out to half of Lancashire. Keep points within
+    // about 10 km of the middle (median) position; search still finds the rest.
+    function fitEstate(animate) {
+      var pts = data.properties.filter(function (p) { return p.lat !== null; }).map(function (p) { return [p.lat, p.lng]; });
+      data.properties.forEach(function (p) { (p.boundary || []).forEach(function (b) { pts.push(b); }); });
+      pts = pts.concat(parcelPoints(data.parcels));
+      if (!pts.length) return view.flyTo(data.centre.lat, data.centre.lng, data.zoom || 14);
+      var mid = [median(pts.map(function (q) { return q[0]; })), median(pts.map(function (q) { return q[1]; }))];
+      var near = pts.filter(function (q) { return Math.abs(q[0] - mid[0]) < 0.09 && Math.abs(q[1] - mid[1]) < 0.15; });
+      if (near.length) view.fit(near, { pad: pad(), animate: animate, maxZ: 16 });
     }
 
-    select(null);
+    var hoverLayer = h("div", { class: "emap-overlay" }, hoverEl);
+    A.append(root, [
+      h("h1", { class: "emap-sr", text: "Estate map" }),
+      view.el,
+      hoverLayer,
+      h("div", { class: "emap-tl" }, searchBox),
+      measureCard,
+      layersBox,
+      tools,
+      dock,
+      legendBox,
+      drawer,
+    ]);
+    // The panels must not start a drag on the map below them.
+    [searchBox, layersBox, tools, dock, legendBox, drawer, measureCard].forEach(function (c) {
+      c.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+      c.addEventListener("wheel", function (e) { e.stopPropagation(); }, { passive: true });
+    });
+    A.show(root);
+    view.measureSize();
+
     view.setItems(data.properties, data.parcels);
+    drawLegend();
+    renderChip();
     var focus = saved.focus;
     saved.focus = false;
     var want = saved.select ? byId[saved.select] : null;
     saved.select = null;
     if (want) select(want);
-    if (focus && want) {
-      if (want.rings && want.rings.length) fitParcels([want]);
-      else if (want.lat !== null && want.lat !== undefined) view.setView(want.lat, want.lng, 16);
-    } else if (focus && saved.filter) {
-      fitParcels(data.parcels.filter(parcelShown));
-    } else if (saved.z === null || saved.lat === null) {
-      // First visit: fit the pins and the land. Later visits keep where you were.
-      var pts = data.properties.filter(function (p) { return p.lat !== null; }).map(function (p) { return [p.lat, p.lng]; });
-      data.properties.forEach(function (p) { (p.boundary || []).forEach(function (b) { pts.push(b); }); });
-      pts = pts.concat(parcelPoints(data.parcels));
-      // Fit the estate, not every pin: a house let elsewhere (miles away) would
-      // otherwise zoom the map out to half of Lancashire. Keep points within
-      // 10 km of the middle (median) position; search still finds the rest.
-      var mid = [median(pts.map(function (q) { return q[0]; })), median(pts.map(function (q) { return q[1]; }))];
-      var near = pts.filter(function (q) { return Math.abs(q[0] - mid[0]) < 0.09 && Math.abs(q[1] - mid[1]) < 0.15; });
-      if (near.length) view.fit(near);
-    }
-    updateReadout();
+    if (focus && want) flyToItem(want);
+    else if (focus && saved.filter) fitParcels(data.parcels.filter(parcelShown), false);
+    else if (saved.z === null || saved.lat === null) fitEstate(false);
     view.redraw();
     renderPlans();
     loadPlans();
   }
 
-  function median(xs) {
-    var s = xs.slice().sort(function (a, b) { return a - b; });
-    return s.length ? s[Math.floor(s.length / 2)] : 0;
-  }
-
+  window.EstateMapView = MapView;
+  MapView.maths = P;
   A.page("map", mapPage);
   UI.extraTabs.push(["#/map", "Map", "map"]);
 })();

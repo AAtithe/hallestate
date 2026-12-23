@@ -1,0 +1,42 @@
+{
+  "name": "Witherslack Hall Estate field app",
+  "short_name": "Field",
+  "description": "The estate map, where you are, and records from the woods: grant evidence, tree safety, felling, hazards and notes.",
+  "id": "/field/",
+  "start_url": "/field/",
+  "scope": "/field/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#1f2a22",
+  "theme_color": "#1f2a22",
+  "lang": "en-GB",
+  "categories": [
+    "business",
+    "productivity",
+    "navigation"
+  ],
+  "icons": [
+    {
+      "src": "/field/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/field/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%231f2a22'/%3E%3Ccircle cx='256' cy='256' r='176' fill='none' stroke='%23e9e2d0' stroke-width='12'/%3E%3Cpath d='M142 322 L198 258 L234 290 L290 206 L350 322' fill='none' stroke='%23e9e2d0' stroke-width='16' stroke-linejoin='round'/%3E%3Cpath d='M158 350 H354' stroke='%23c9a45a' stroke-width='12'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%231f2a22'/%3E%3Ccircle cx='256' cy='256' r='140' fill='none' stroke='%23e9e2d0' stroke-width='10'/%3E%3Cpath d='M166 308 L210 258 L238 283 L282 217 L330 308' fill='none' stroke='%23e9e2d0' stroke-width='13' stroke-linejoin='round'/%3E%3Cpath d='M178 330 H334' stroke='%23c9a45a' stroke-width='10'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

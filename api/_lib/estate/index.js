@@ -6,7 +6,7 @@ const { today } = require("../../../assets/js/stays");
 
 const RESERVED = ["id", "reg", "notes", "history", "archived", "createdAt", "updatedAt"];
 
-const MODULES = ["properties", "compliance", "grants", "people", "repairs", "evidence", "insurance", "governance", "xero", "map", "rentreview", "land", "leases", "documents", "cases", "maintenance", "plans"].map((name) => ({ name, ...require(`./${name}`) }));
+const MODULES = ["properties", "compliance", "grants", "people", "repairs", "evidence", "insurance", "governance", "xero", "map", "rentreview", "land", "leases", "documents", "cases", "maintenance", "contractors", "plans", "finance", "directdebit", "health", "tax", "natcap", "portal", "maillog", "field"].map((name) => ({ name, ...require(`./${name}`) }));
 
 const REGISTERS = {};
 for (const mod of MODULES) {

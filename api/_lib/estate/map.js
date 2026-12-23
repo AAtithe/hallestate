@@ -176,6 +176,75 @@ async function repairsByProperty(ctx) {
   return out;
 }
 
+const OPEN_CASE = ["new", "acknowledged", "in-progress", "waiting-tenant", "waiting-contractor"];
+
+// Open tenant cases counted by property and by tenancy, or null where the
+// cases module is not there.
+async function casesBy(ctx) {
+  if (!ctx.registers.cases) return null;
+  const byProperty = new Map();
+  const byTenancy = new Map();
+  for (const c of await loadSafe(ctx, "cases")) {
+    if (!OPEN_CASE.includes(c.status || "new")) continue;
+    if (c.property) byProperty.set(c.property, (byProperty.get(c.property) || 0) + 1);
+    if (c.tenancy) byTenancy.set(c.tenancy, (byTenancy.get(c.tenancy) || 0) + 1);
+  }
+  return { byProperty, byTenancy };
+}
+
+// A tenancy as the map's detail drawer shows it: who, what rent, and the
+// dates that matter. Rent stays in pence.
+function tenancySummary(t, propsById) {
+  const prop = t.property ? propsById.get(t.property) : null;
+  return {
+    id: t.id,
+    tenant: t.tenant || null,
+    tenancyType: t.tenancyType || null,
+    status: t.status || null,
+    rent: Number.isInteger(t.rent) ? t.rent : null,
+    startDate: t.startDate || null,
+    endDate: t.endDate || null,
+    reviewDate: t.reviewDate || null,
+    breakDate: t.breakDate || null,
+    property: t.property || null,
+    propertyName: prop ? prop.name || prop.id : null,
+  };
+}
+
+const HECTARES_PER_ACRE = 0.40468564224;
+
+// --------------------------------------------------------------------------
+// Base maps
+// --------------------------------------------------------------------------
+//
+// OpenStreetMap is always there. Aerial imagery is optional: a tile URL
+// template in MAP_AERIAL_URL ("https://host/path/{z}/{x}/{y}.jpg", with {r}
+// where the provider has retina tiles as "@2x") and its credit line in
+// MAP_AERIAL_ATTRIBUTION. The template reaches every signed-in browser, so a
+// provider key in it must be one restricted to this site. The page's
+// security policy must allow the host for images (see the README).
+function aerialConfig(env = process.env) {
+  const url = String(env.MAP_AERIAL_URL || "").trim();
+  if (!url) return null;
+  let host;
+  try {
+    const u = new URL(url.replace(/\{[a-z]\}/g, "0"));
+    if (u.protocol !== "https:") return null;
+    host = u.host;
+  } catch {
+    return null;
+  }
+  if (!["{z}", "{x}", "{y}"].every((k) => url.includes(k))) return null;
+  const maxZoom = Math.round(Number(env.MAP_AERIAL_MAX_ZOOM));
+  return {
+    url,
+    host,
+    attribution: String(env.MAP_AERIAL_ATTRIBUTION || "").trim().slice(0, 200) || "Aerial imagery",
+    maxZoom: maxZoom >= 10 && maxZoom <= 22 ? maxZoom : 19,
+    retina: url.includes("{r}"),
+  };
+}
+
 // Land parcels with their boundaries, or null where the land module is not
 // there. A failure here must not take the property pins down with it.
 async function landParcels(ctx) {
@@ -196,7 +265,27 @@ async function mapData(ctx) {
   const E = require("./index");
   const reg = E.REGISTERS.properties;
   const props = await loadSafe(ctx, "properties");
-  const [missing, repairs, parcels] = await Promise.all([complianceMissing(ctx, props), repairsByProperty(ctx), landParcels(ctx)]);
+  const [missing, repairs, parcels, cases, tenancies] = await Promise.all([
+    complianceMissing(ctx, props),
+    repairsByProperty(ctx),
+    landParcels(ctx),
+    casesBy(ctx),
+    loadSafe(ctx, "tenancies"),
+  ]);
+  const propsById = new Map(props.map((p) => [p.id, p]));
+  const isLive = require("./properties").isLive;
+  // Every tenancy a pin or a parcel points at, for the detail drawer.
+  const tenancyOut = {};
+  const wantTenancy = (t) => {
+    if (!t || tenancyOut[t.id]) return;
+    const s = tenancySummary(t, propsById);
+    s.openCases = cases ? cases.byTenancy.get(t.id) || 0 : null;
+    const rep = repairs && t.property ? repairs.get(t.property) : null;
+    s.openRepairs = repairs ? (rep ? rep.open : 0) : null;
+    tenancyOut[t.id] = s;
+  };
+  const tById = new Map(tenancies.map((t) => [t.id, t]));
+  for (const p of parcels || []) if (p.tenancy) wantTenancy(tById.get(p.tenancy));
 
   const out = [];
   for (const p of props) {
@@ -207,6 +296,12 @@ async function mapData(ctx) {
     const lng = num(p.lng);
     const placed = inBounds(lat, lng);
     const rep = repairs ? repairs.get(p.id) || { open: 0, hazard: false } : null;
+    // Live tenancies, newest first, the same rule as the register's derive.
+    const live = tenancies
+      .filter((t) => t.property === p.id && isLive(t, ctx.today))
+      .sort((a, b) => String(b.startDate || "").localeCompare(String(a.startDate || "")));
+    live.forEach(wantTenancy);
+    const acres = num(p.acres);
     out.push({
       id: p.id,
       name: p.name || p.id,
@@ -222,6 +317,10 @@ async function mapData(ctx) {
       complianceMissing: missing ? missing.get(p.id) || 0 : null,
       openRepairs: rep ? rep.open : null,
       hazard: rep ? rep.hazard : null,
+      openCases: cases ? cases.byProperty.get(p.id) || 0 : null,
+      tenancies: live.map((t) => t.id),
+      // From the acres on the record; the page prefers measured parcels.
+      hectares: acres !== null && acres > 0 ? Math.round(acres * HECTARES_PER_ACRE * 100) / 100 : null,
     });
   }
   out.sort((a, b) => String(a.name).localeCompare(String(b.name), "en", { numeric: true }));
@@ -230,11 +329,19 @@ async function mapData(ctx) {
     zoom: START_ZOOM,
     bounds: BOUNDS,
     canPosition: hasPositionFields(reg),
-    checks: { compliance: missing !== null, repairs: repairs !== null, land: parcels !== null },
+    checks: { compliance: missing !== null, repairs: repairs !== null, land: parcels !== null, cases: cases !== null },
+    // Base maps the page may offer. Aerial is null unless configured.
+    basemaps: { osm: true, aerial: publicAerial(aerialConfig()) },
     properties: out,
+    tenancies: tenancyOut,
     // Land parcels drawn under the pins; see land.mapParcels for the shape.
     parcels: parcels || [],
   };
+}
+
+// What the browser needs of the aerial setting (not the host on its own).
+function publicAerial(a) {
+  return a ? { url: a.url, attribution: a.attribution, maxZoom: a.maxZoom, retina: a.retina } : null;
 }
 
 // Places n pins evenly on a ring of RING_METRES around a centroid. One pin
@@ -368,4 +475,6 @@ module.exports = {
   normalPostcode,
   ringPositions,
   isHazard,
+  aerialConfig,
+  tenancySummary,
 };
