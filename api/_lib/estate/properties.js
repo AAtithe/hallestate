@@ -5,12 +5,13 @@
 //   tenancies     who occupies it, on what terms, at what rent (rent is per year)
 //   rentReceipts  rent actually received, one line per payment
 //
-// From these we work out each tenancy's rent position (due so far this rent
-// year, received, arrears, next rent due), the rent roll, and the dated
+// From these we work out each tenancy's rent position (brought forward, due so
+// far this rent year, received, arrears, next rent due), the rent roll, and the dated
 // lettings events for the compliance calendar.
 
 const core = require("./core");
 const notices = require("./notices");
+const S = require("../../../assets/js/stays");
 
 // --------------------------------------------------------------------------
 // Options
@@ -122,15 +123,22 @@ function byId(list) {
 // --------------------------------------------------------------------------
 
 // Rent is payable in advance on each period date, counted from the start date
-// (or from 1 January this year when there is no start date). We only look at
-// the current rent year, which begins on the latest anniversary of that date,
-// because old tenancies have no receipts history before the register began.
+// (or from 1 January when there is no start date). The account runs without a
+// break from the date receipts are recorded here ("Receipts recorded from"),
+// so a debt or credit carries over from one rent year to the next. Figures are
+// shown for the current rent year, which begins on the latest anniversary of
+// the start date, with everything before it as one balance brought forward.
 //
+//   broughtForward  owed (or, if negative, in credit) when this rent year began
 //   rentDueToDate   rent for every period that has begun this rent year
 //   receivedToDate  receipts dated in this rent year up to today
-//   arrears         the difference, if positive (a credit shows as credit)
-//   arrearsSince    the first period date not fully paid
+//   arrears         broughtForward + due - received, if positive
+//   credit          the same, if negative
+//   arrearsSince    the oldest period date not fully paid, in any year
 //   nextRentDue     the next period date after today
+//
+// Each period is charged at the rent in force on its own date (rentOn), so an
+// increase never reprices rent that fell due before it.
 //
 // A year's rent is split so the periods add up to the yearly rent exactly:
 // £1,000 a year quarterly is £250, £250, £250, £250; £100 monthly rounds
@@ -139,52 +147,96 @@ function rentPosition(t, receipts, today) {
   return rentDetail(t, receipts, today).position;
 }
 
+// "2026-04-01, 9600.00": the rent was £9,600 a year for periods before 1 April 2026.
+const PAST_RENT = /^(\d{4}-\d{2}-\d{2})\s*[,:\s]\s*£?\s*(\d[\d,]*(?:\.\d{1,2})?)$/;
+
+function pastRents(t) {
+  return (t.pastRents || [])
+    .map((line) => PAST_RENT.exec(String(line)))
+    .filter(Boolean)
+    .map((m) => ({ until: m[1], rent: Math.round(Number(m[2].replace(/,/g, "")) * 100) }))
+    .sort((a, b) => a.until.localeCompare(b.until));
+}
+
+const pastRentLine = (r) => `${r.until}, ${(r.rent / 100).toFixed(2)}`;
+
+// The yearly rent in force on a date.
+function rentOn(t, date) {
+  const past = pastRents(t).find((r) => date < r.until);
+  return past ? past.rent : Number(t.rent) || 0;
+}
+
+// Keep the old rent when the rent changes, so periods already charged stay as
+// they were. The change takes effect on the "Last rent increase" date if that
+// was entered at the same time, otherwise today. Nothing is kept for periods
+// before receipts were recorded, or when the past rents were edited by hand.
+function keepPastRent(prev, next, today) {
+  if ((Number(prev.rent) || 0) === (Number(next.rent) || 0) || !Number(prev.rent)) return;
+  if (JSON.stringify(prev.pastRents || []) !== JSON.stringify(next.pastRents || [])) return;
+  const from = next.lastIncrease && next.lastIncrease !== prev.lastIncrease ? next.lastIncrease : today;
+  if (!next.rentTrackedFrom || from <= next.rentTrackedFrom) return;
+  const list = pastRents(prev);
+  const before = list.find((r) => r.until >= from);
+  const kept = list.filter((r) => r.until < from);
+  kept.push({ until: from, rent: before ? before.rent : Number(prev.rent) });
+  next.pastRents = kept.map(pastRentLine);
+}
+
 // The rent position with the periods due and receipts counted this rent year,
-// for statements and arrears letters.
+// for statements, and every period since recording began (allDues, with
+// allReceived) for working out which are unpaid.
 function rentDetail(t, receipts, today) {
-  const rent = Number(t.rent) || 0;
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
   const perYear = 12 / months;
-  const anchor = t.startDate || `${today.slice(0, 4)}-01-01`;
-  const empty = { rentYearStart: null, periodsDue: 0, rentDueToDate: 0, receivedToDate: 0, arrears: 0, credit: 0, arrearsSince: null, nextRentDue: null };
-  const none = (position) => ({ position, dues: [], receipts: [] });
-  if (!rent) return none(empty);
+  const empty = { rentYearStart: null, broughtForward: 0, periodsDue: 0, rentDueToDate: 0, receivedToDate: 0, arrears: 0, credit: 0, arrearsSince: null, nextRentDue: null };
+  const none = (position) => ({ position, dues: [], receipts: [], allDues: [], allReceived: 0 });
+  if (!Number(t.rent) && !pastRents(t).length) return none(empty);
   // Arrears only count from the date receipts are recorded here. Before that
   // the register has no evidence either way, so it says nothing.
   const trackedFrom = t.rentTrackedFrom || null;
   if (!trackedFrom) return none({ ...empty, tracked: false });
+  const anchor = t.startDate || `${(trackedFrom < today ? trackedFrom : today).slice(0, 4)}-01-01`;
   if (anchor > today) return none({ ...empty, nextRentDue: t.endDate && anchor >= t.endDate ? null : anchor });
 
   // Latest anniversary of the anchor on or before today.
   let years = Number(today.slice(0, 4)) - Number(anchor.slice(0, 4));
-  let yearStart = core.addMonthsExact(anchor, 12 * years);
-  while (yearStart > today) yearStart = core.addMonthsExact(anchor, 12 * --years);
+  while (core.addMonthsExact(anchor, 12 * years) > today) years--;
+  const yearStart = core.addMonthsExact(anchor, 12 * years);
 
   const ended = (d) => t.endDate && d >= t.endDate;
-  const periodRent = (k) => Math.floor((rent * (k + 1)) / perYear) - Math.floor((rent * k) / perYear);
+  const periodRent = (rent, k) => Math.floor((rent * (k + 1)) / perYear) - Math.floor((rent * k) / perYear);
 
-  const dues = [];
+  const allDues = [];
   let nextRentDue = null;
-  for (let k = 0; k <= perYear; k++) {
-    const d = core.addMonthsExact(yearStart, k * months);
+  const firstYear = Math.max(0, Number(trackedFrom.slice(0, 4)) - Number(anchor.slice(0, 4)) - 1);
+  for (let n = Math.min(firstYear, years) * perYear; ; n++) {
+    const k = n % perYear;
+    const d = core.addMonthsExact(core.addMonthsExact(anchor, 12 * Math.floor(n / perYear)), k * months);
     if (ended(d)) break;
     if (d > today) {
       nextRentDue = d;
       break;
     }
-    if (k < perYear && d >= trackedFrom) dues.push({ date: d, amount: periodRent(k) });
+    const amount = periodRent(rentOn(t, d), k);
+    if (d >= trackedFrom && amount) allDues.push({ date: d, amount });
   }
 
   const counted = receipts
-    .filter((r) => !r.archived && r.tenancy === t.id && r.date >= yearStart && r.date >= trackedFrom && r.date <= today)
+    .filter((r) => !r.archived && r.tenancy === t.id && r.date >= trackedFrom && r.date <= today)
     .sort((a, b) => a.date.localeCompare(b.date));
-  const receivedToDate = counted.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
-  const rentDueToDate = dues.reduce((sum, d) => sum + d.amount, 0);
+  const sum = (list) => list.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+  const thisYear = (list) => list.filter((x) => x.date >= yearStart);
+  const dues = thisYear(allDues);
+  const received = thisYear(counted);
+  const rentDueToDate = sum(dues);
+  const receivedToDate = sum(received);
+  const allReceived = sum(counted);
+  const balance = sum(allDues) - allReceived;
 
   // Apply what was received to the oldest periods first.
-  let left = receivedToDate;
+  let left = allReceived;
   let arrearsSince = null;
-  for (const d of dues) {
+  for (const d of allDues) {
     if (left >= d.amount) left -= d.amount;
     else {
       arrearsSince = d.date;
@@ -196,16 +248,19 @@ function rentDetail(t, receipts, today) {
     position: {
       tracked: true,
       rentYearStart: yearStart,
+      broughtForward: balance - rentDueToDate + receivedToDate,
       periodsDue: dues.length,
       rentDueToDate,
       receivedToDate,
-      arrears: Math.max(0, rentDueToDate - receivedToDate),
-      credit: Math.max(0, receivedToDate - rentDueToDate),
+      arrears: Math.max(0, balance),
+      credit: Math.max(0, -balance),
       arrearsSince,
       nextRentDue,
     },
     dues,
-    receipts: counted,
+    receipts: received,
+    allDues,
+    allReceived,
   };
 }
 
@@ -236,7 +291,12 @@ async function deriveTenancy(t, ctx) {
   if (live && t.marketRent && t.rent && !t.staffHousing && t.rent < t.marketRent / 2) {
     warnings.push(`Rent is under half the market rent (${gbp(t.rent)} against ${gbp(t.marketRent)} a year) and this is not staff housing. Check whether a review is due.`);
   }
+  if (t.status === "ended" && !t.endDate && t.rentTrackedFrom && t.rent) warnings.push("Marked ended with no end date, so rent is still being charged. Enter the date it ended.");
   if (live && pos.arrears) warnings.push(`Arrears of ${gbp(pos.arrears)}${pos.arrearsSince ? ` since ${pos.arrearsSince}` : ""}.`);
+
+  if (live && t.rent && t.rentTrackedFrom && t.lastIncrease && t.lastIncrease > t.rentTrackedFrom && t.lastIncrease <= today && !pastRents(t).some((r) => r.until >= t.lastIncrease)) {
+    warnings.push(`The rent last went up on ${t.lastIncrease}, after receipts began to be recorded, but the rent before that is not entered. Earlier periods are charged at today's rent, so arrears may be wrong. Add it under Earlier rents.`);
+  }
 
   switch (t.tenancyType) {
     case "regulated":
@@ -298,6 +358,16 @@ function termEnd(t) {
 // Rules on the tenancy record that core.create and core.update apply. Lease
 // dates are checked against each other so the lease schedule can trust them.
 function validateTenancy(t) {
+  if (Array.isArray(t.pastRents) && t.pastRents.length) {
+    t.pastRents.forEach((line, i) => {
+      const m = PAST_RENT.exec(String(line));
+      if (!m) core.fail(`Earlier rents line ${i + 1} should be a date and a yearly rent, for example 2026-04-01, 9600.00`);
+      core.cleanValue({ key: "pastRents", label: `Earlier rents line ${i + 1}`, type: "date" }, m[1]);
+    });
+    const list = pastRents(t);
+    if (new Set(list.map((r) => r.until)).size !== list.length) core.fail("Earlier rents has the same date twice.");
+    t.pastRents = list.map(pastRentLine);
+  }
   if (t.firstReviewDate && t.startDate && t.firstReviewDate <= t.startDate) core.fail("The first review date must be after the start date.");
   if (Array.isArray(t.breakDates) && t.breakDates.length) {
     const end = termEnd(t);
@@ -436,7 +506,8 @@ const tenancies = {
     { key: "staffHousing", label: "Staff housing", type: "bool", group: "Tenancy", help: "Staff benefit: full time half market rent and free wood, part time pro rata" },
     { key: "rent", label: "Rent a year", type: "money", group: "Rent", help: "The yearly rent, whatever the payment frequency." },
     { key: "rentFrequency", label: "Paid", type: "select", options: FREQUENCIES, default: "monthly", group: "Rent", help: "Rent is due in advance on each period date from the start date." },
-    { key: "rentTrackedFrom", label: "Receipts recorded from", type: "date", group: "Rent", help: "The first date the estate records rent received here. Arrears are only worked out from this date, so the register never reports rent as unpaid just because older receipts were never entered. Leave blank until receipts are being recorded." },
+    { key: "rentTrackedFrom", label: "Receipts recorded from", type: "date", group: "Rent", help: "The first date the estate records rent received here. Arrears are only worked out from this date, so the register never reports rent as unpaid just because older receipts were never entered. Unpaid rent and credit carry forward from year to year. Leave blank until receipts are being recorded." },
+    { key: "pastRents", label: "Earlier rents", type: "list", max: 60, group: "Rent", help: "Filled in when the rent changes, so rent already due keeps its old price. One per line: the date the rent changed, then the yearly rent before it, for example 2026-04-01, 9600.00. If you changed the rent only to correct a mistake, delete the line that was added." },
     { key: "marketRent", label: "Market rent a year", type: "money", group: "Rent" },
     { key: "vatOnRent", label: "VAT on rent", type: "bool", group: "Rent", help: "Charge VAT on this rent. Follows the property's option to tax; dwellings never carry VAT." },
     { key: "lastIncrease", label: "Last rent increase", type: "date", group: "Rent", help: "The date the last increase took effect. A section 13 increase cannot start within 52 weeks of it." },
@@ -482,6 +553,7 @@ const tenancies = {
   ],
   derive: deriveTenancy,
   validate: validateTenancy,
+  beforeUpdate: (prev, next, ctx) => keepPastRent(prev, next, (ctx && ctx.today) || S.today()),
 };
 
 const rentReceipts = {
@@ -536,8 +608,10 @@ async function rentRoll(ctx, filters = {}) {
       reviewDate: t.reviewDate || null,
       endDate: t.endDate || null,
       toConfirm: Boolean(t.toConfirm),
+      broughtForward: pos.broughtForward,
       rentDueToDate: pos.rentDueToDate,
       receivedToDate: pos.receivedToDate,
+      credit: pos.credit,
       arrears: pos.arrears,
       arrearsSince: pos.arrearsSince,
       nextRentDue: pos.nextRentDue,
@@ -552,7 +626,9 @@ async function rentRoll(ctx, filters = {}) {
     net: sum(rows, "rent"),
     vat: sum(rows, "vat"),
     gross: sum(rows, "gross"),
+    broughtForward: sum(rows, "broughtForward"),
     due: sum(rows, "rentDueToDate"),
+    credit: sum(rows, "credit"),
     received: sum(rows, "receivedToDate"),
     arrears: sum(rows, "arrears"),
   };
@@ -570,14 +646,14 @@ async function rentRoll(ctx, filters = {}) {
 }
 
 function rollCsv(roll) {
-  const header = ["tenancy", "property", "kind", "tenant", "type", "status", "rent_a_year", "frequency", "due_to_date", "received_to_date", "arrears", "arrears_since", "next_rent_due", "review_date", "end_date", "staff_housing", "to_confirm", "vat_a_year", "gross_a_year"];
+  const header = ["tenancy", "property", "kind", "tenant", "type", "status", "rent_a_year", "frequency", "due_to_date", "received_to_date", "arrears", "arrears_since", "next_rent_due", "review_date", "end_date", "staff_housing", "to_confirm", "vat_a_year", "gross_a_year", "brought_forward", "credit"];
   const pounds = (p) => (p / 100).toFixed(2);
   const rows = roll.rows.map((r) => [
     r.id, r.propertyName, r.kind, r.tenant, r.typeLabel, r.status, pounds(r.rent), r.rentFrequency, pounds(r.rentDueToDate), pounds(r.receivedToDate),
     pounds(r.arrears), r.arrearsSince, r.nextRentDue, r.reviewDate, r.endDate, r.staffHousing ? "yes" : "no", r.toConfirm ? "yes" : "no",
-    pounds(r.vat), pounds(r.gross),
+    pounds(r.vat), pounds(r.gross), pounds(r.broughtForward), pounds(r.credit),
   ]);
-  rows.push(["", "Total", "", "", "", "", pounds(roll.totals.rent), "", pounds(roll.totals.due), pounds(roll.totals.received), pounds(roll.totals.arrears), "", "", "", "", "", "", pounds(roll.totals.vat), pounds(roll.totals.gross)]);
+  rows.push(["", "Total", "", "", "", "", pounds(roll.totals.rent), "", pounds(roll.totals.due), pounds(roll.totals.received), pounds(roll.totals.arrears), "", "", "", "", "", "", pounds(roll.totals.vat), pounds(roll.totals.gross), pounds(roll.totals.broughtForward), pounds(roll.totals.credit)]);
   return [header, ...rows].map((row) => row.map(core.csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
@@ -766,6 +842,7 @@ module.exports = {
   // For tests and other modules.
   rentPosition,
   rentDetail,
+  rentOn,
   isLive,
   documentCheck,
   notice,

@@ -152,10 +152,9 @@ async function save(reg, before, after, ctx) {
 // Rent periods of tenancy t whose date falls in month "YYYY-MM", with the
 // amount for each. Follows properties.rentDetail exactly: periods counted
 // from the start date (or 1 January), a year's rent split so the periods add
-// up to it, nothing on or after the end date.
+// up to it at the rent in force on each date, nothing on or after the end date.
 function periodsInMonth(t, month) {
-  const rent = Number(t.rent) || 0;
-  if (!rent || !/^\d{4}-\d{2}$/.test(month)) return [];
+  if (!Number(t.rent) || !/^\d{4}-\d{2}$/.test(month)) return [];
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
   const perYear = 12 / months;
   const from = `${month}-01`;
@@ -169,6 +168,7 @@ function periodsInMonth(t, month) {
     const d = core.addMonthsExact(core.addMonthsExact(anchor, 12 * year), k * months);
     if (d >= to) break;
     if (t.endDate && d >= t.endDate) break;
+    const rent = P.rentOn(t, d);
     if (d >= from) out.push({ date: d, amount: Math.floor((rent * (k + 1)) / perYear) - Math.floor((rent * k) / perYear) });
   }
   return out;
@@ -716,6 +716,7 @@ async function arrearsExceptions(ctx, tolerance = 500) {
       arrears: pos.arrears,
       arrearsSince: pos.arrearsSince,
       daysOverdue: pos.arrearsSince ? core.daysBetween(pos.arrearsSince, ctx.today) : 0,
+      broughtForward: pos.broughtForward,
       due: pos.rentDueToDate,
       received: pos.receivedToDate,
       inFlight,

@@ -228,8 +228,8 @@ function periodAmount(rent, perYear, k) {
 // from the start date, or 1 January of the year when there is none; none on
 // or after the end date.
 function rentDueDates(t, from, to) {
-  const rent = money(t.rent);
-  if (!rent) return [];
+  if (!money(t.rent)) return [];
+  const { rentOn } = require("./properties");
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
   const perYear = 12 / months;
   const anchor = t.startDate || `${from.slice(0, 4)}-01-01`;
@@ -241,7 +241,7 @@ function rentDueDates(t, from, to) {
     if (d > to) break;
     if (t.endDate && d >= t.endDate) break;
     if (d < from) continue;
-    out.push({ date: d, amount: periodAmount(rent, perYear, k) });
+    out.push({ date: d, amount: periodAmount(rentOn(t, d), perYear, k) });
   }
   return out;
 }

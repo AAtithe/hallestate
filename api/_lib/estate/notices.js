@@ -4,7 +4,7 @@
 //                  assured periodic tenancy in England. It is NOT the notice:
 //                  the prescribed form (Form 4A) must be used, and this sheet
 //                  gives the figures to fill it in.
-//   statement(..)  a rent statement for the current rent year
+//   statement(..)  a rent statement for the current rent year, with the balance brought forward
 //   arrears(..)    a first, polite reminder about unpaid rent
 //
 // This file only works on data passed in. properties.js loads the records and
@@ -180,16 +180,19 @@ function section13({ tenancy: t, property, today, newRent, startDate, served }) 
 // Rent statement
 // --------------------------------------------------------------------------
 
-// detail = { position, dues: [{date, amount}], receipts: [rentReceipt] } for this rent year.
+// detail = { position, dues: [{date, amount}], receipts: [rentReceipt] } for this rent
+// year. Anything owed or in credit from before it opens the statement.
 function statement({ tenancy: t, property, today, detail }) {
   const pos = detail.position;
   if (!t.rent) core.fail("No rent is recorded for this tenancy.");
   if (pos.tracked === false) core.fail("Rent received is not being recorded for this tenancy yet, so there is no statement. Set \"Receipts recorded from\" on the tenancy first.");
   const lines = [];
+  const bf = pos.broughtForward || 0;
   for (const d of detail.dues) lines.push({ date: d.date, text: "Rent due", charge: d.amount, paid: 0 });
   for (const r of detail.receipts) lines.push({ date: r.date, text: `Received${r.method ? ` (${r.method.replace(/-/g, " ")})` : ""}${r.reference ? `, ${r.reference}` : ""}`, charge: 0, paid: Number(r.amount) || 0 });
   // Charges before payments on the same day, so a payment on the due date nets off.
   lines.sort((a, b) => a.date.localeCompare(b.date) || b.charge - a.charge);
+  if (bf) lines.unshift({ date: pos.rentYearStart, text: bf > 0 ? "Balance brought forward" : "Credit brought forward", charge: Math.max(0, bf), paid: Math.max(0, -bf) });
   let balance = 0;
   for (const l of lines) {
     balance += l.charge - l.paid;
@@ -213,7 +216,7 @@ function statement({ tenancy: t, property, today, detail }) {
     from: pos.rentYearStart,
     to: today,
     lines,
-    totals: { due: pos.rentDueToDate, received: pos.receivedToDate, arrears: pos.arrears, credit: pos.credit },
+    totals: { broughtForward: bf, due: pos.rentDueToDate, received: pos.receivedToDate, arrears: pos.arrears, credit: pos.credit },
     balance,
     notes,
   };
@@ -239,7 +242,7 @@ function arrears({ tenancy: t, property, today, detail }) {
   const pos = detail.position;
   if (pos.tracked === false) core.fail("Rent received is not being recorded for this tenancy yet, so arrears cannot be shown.");
   if (!pos.arrears) core.fail("There are no arrears on this tenancy.");
-  const periods = unpaidPeriods(detail.dues, pos.receivedToDate);
+  const periods = unpaidPeriods(detail.allDues, detail.allReceived);
   const L = landlord();
   const prop = propertyBlock(property);
   const list = periods.map((p) => `${longDate(p.date)}: ${gbp(p.outstanding)}${p.paid ? ` (of ${gbp(p.due)})` : ""}`);

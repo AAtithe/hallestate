@@ -598,7 +598,9 @@
       var rows = [];
       (r.dues || []).forEach(function (x) { rows.push({ date: x.date, what: "Rent due", due: x.amount, paid: null }); });
       (r.receipts || []).forEach(function (x) { rows.push({ date: x.date, what: "Payment received", due: null, paid: x.amount }); });
+      var bf = pos.broughtForward || 0;
       rows.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.due ? -1 : 1); });
+      if (bf) rows.unshift({ date: pos.rentYearStart, what: bf > 0 ? "Balance brought forward" : "Credit brought forward", due: bf > 0 ? bf : null, paid: bf < 0 ? -bf : null });
       var running = 0;
       var balance;
       if (pos.arrears) balance = h("div", { class: "pt-balance is-owed" }, h("span", { text: "Outstanding" }), h("b", { text: money(pos.arrears) }), pos.arrearsSince ? h("small", { text: "Since " + date(pos.arrearsSince) }) : null);
@@ -606,7 +608,7 @@
       else balance = h("div", { class: "pt-balance is-good" }, h("span", { text: "Balance" }), h("b", { text: "Up to date" }));
       show(pageHead("Rent", "Rent statement", r.rent ? "Your rent is " + money(r.rent) + " a year, paid " + (FREQ[r.frequency] || r.frequency || "monthly") + " in advance." : null),
         pos.tracked ? h("div", { class: "pt-tiles" },
-          h("div", { class: "pt-tile" }, h("span", { class: "pt-tile__label", text: "Due this rent year" }), h("b", { text: money(pos.rentDueToDate) }), h("span", { class: "pt-tile__sub", text: "From " + date(pos.rentYearStart) })),
+          h("div", { class: "pt-tile" }, h("span", { class: "pt-tile__label", text: "Due this rent year" }), h("b", { text: money(pos.rentDueToDate) }), h("span", { class: "pt-tile__sub", text: "From " + date(pos.rentYearStart) + (bf > 0 ? ", plus " + money(bf) + " brought forward" : bf < 0 ? ", less " + money(-bf) + " credit brought forward" : "") })),
           h("div", { class: "pt-tile" }, h("span", { class: "pt-tile__label", text: "Received" }), h("b", { text: money(pos.receivedToDate) }), h("span", { class: "pt-tile__sub", text: (r.receipts || []).length + " payment" + ((r.receipts || []).length === 1 ? "" : "s") })),
           balance) : h("section", { class: "pt-panel" }, h("p", { class: "pt-muted", text: "The estate has not started keeping your rent statement here yet. Ask the estate office if you need one." })),
         pos.nextRentDue ? h("p", { class: "pt-lede", text: "Next rent due " + date(pos.nextRentDue) + "." }) : null,

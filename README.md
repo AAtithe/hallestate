@@ -198,6 +198,7 @@ Screens: Overview (one card per register and the next three months), Calendar (e
 Rules that matter:
 
 - Arrears are only worked out from a tenancy's "Receipts recorded from" date. Before that the register has no evidence either way and says nothing, so it never reports rent as unpaid just because older receipts were never entered.
+- From that date the rent account runs on without a yearly reset. Unpaid rent and credit carry into the next rent year; the rent roll, tenancy page, statement and tenant portal show them as a balance brought forward. Each period is charged at the rent in force on its date: when the rent changes, the old rent is kept under "Earlier rents" on the tenancy. If the rent was changed only to correct a mistake, delete that line.
 - Records loaded from old documents carry "To confirm" until someone checks them.
 - Payroll stays in the payroll software. The people register holds no addresses, NI numbers, pay or health data.
 - Archive rather than delete, so the history stays complete. Only the owner can delete.

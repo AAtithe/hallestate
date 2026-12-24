@@ -135,9 +135,11 @@ function show(v) {
 function update(reg, rec, patch, by, opts = {}) {
   const changed = cleanFields(reg, patch || {}, rec);
   const next = { ...JSON.parse(JSON.stringify(rec)), ...changed };
+  // A register can set fields of its own when others change (beforeUpdate).
+  if (reg.beforeUpdate) reg.beforeUpdate(rec, next, opts.ctx);
   const changes = [];
   for (const field of reg.fields) {
-    if (!(field.key in changed)) continue;
+    if (field.computed) continue;
     if (JSON.stringify(rec[field.key]) !== JSON.stringify(next[field.key])) {
       changes.push(`${field.label} ${show(rec[field.key])} to ${show(next[field.key])}`);
     }

@@ -59,8 +59,9 @@ test("arrears: monthly rent in advance from the start date", () => {
 
 test("arrears: quarterly and yearly, rent year from the latest anniversary", () => {
   // Quarterly £1,000 from 25 Mar 2015: this rent year starts 25 Mar 2026,
-  // quarters due 25 Mar, 25 Jun, 25 Sep = £750. A receipt before the rent year doesn't count.
-  const q = make("tenancies", { property: "PR-1", tenant: "Q", rent: 100000, rentFrequency: "quarterly", startDate: "2015-03-25" });
+  // quarters due 25 Mar, 25 Jun, 25 Sep = £750. Receipts are recorded from
+  // 25 Mar 2026, so an earlier one doesn't count.
+  const q = make("tenancies", { property: "PR-1", tenant: "Q", rent: 100000, rentFrequency: "quarterly", startDate: "2015-03-25", rentTrackedFrom: "2026-03-25" });
   const pos = P.rentPosition(q, [receipt(q, "2026-01-10", 25000), receipt(q, "2026-03-25", 25000)], TODAY);
   assert.equal(pos.rentYearStart, "2026-03-25");
   assert.equal(pos.rentDueToDate, 75000);
@@ -69,7 +70,7 @@ test("arrears: quarterly and yearly, rent year from the latest anniversary", () 
   assert.equal(pos.nextRentDue, "2026-12-25");
 
   // Yearly with no start date: due 1 Jan, paid in full, next due 1 Jan.
-  const y = make("tenancies", { property: "PR-1", tenant: "Y", rent: 50000, rentFrequency: "yearly" });
+  const y = make("tenancies", { property: "PR-1", tenant: "Y", rent: 50000, rentFrequency: "yearly", rentTrackedFrom: "2026-01-01" });
   const ypos = P.rentPosition(y, [receipt(y, "2026-01-05", 50000)], TODAY);
   assert.equal(ypos.rentDueToDate, 50000);
   assert.equal(ypos.arrears, 0);
@@ -86,6 +87,108 @@ test("arrears: quarterly and yearly, rent year from the latest anniversary", () 
   const ended = make("tenancies", { property: "PR-1", tenant: "E", rent: 120000, startDate: "2026-01-01", endDate: "2026-03-15" });
   assert.equal(P.rentPosition(ended, [], TODAY).rentDueToDate, 30000);
   assert.equal(P.rentPosition(ended, [], TODAY).nextRentDue, null);
+});
+
+// Every position must balance: brought forward + due - received = arrears - credit.
+function balances(pos) {
+  assert.equal(pos.broughtForward + pos.rentDueToDate - pos.receivedToDate, pos.arrears - pos.credit);
+  return pos;
+}
+
+test("arrears carry over the anniversary, and are cleared by later receipts", () => {
+  // £12,000 a year monthly from 1 Mar 2025. Seven of twelve months paid: £5,000 owed.
+  const t = make("tenancies", { property: "PR-1", tenant: "C", rent: 1200000, rentFrequency: "monthly", startDate: "2025-03-01", rentTrackedFrom: "2025-03-01" });
+  const paid = [3, 4, 5, 6, 7, 8, 9].map((m) => receipt(t, `2025-0${m}-01`, 100000));
+  assert.equal(balances(P.rentPosition(t, paid, "2026-02-28")).arrears, 500000);
+  // The next day is the anniversary: £5,000 brought forward plus March's rent.
+  const after = balances(P.rentPosition(t, paid, "2026-03-01"));
+  assert.equal(after.rentYearStart, "2026-03-01");
+  assert.equal(after.broughtForward, 500000);
+  assert.equal(after.rentDueToDate, 100000);
+  assert.equal(after.arrears, 600000);
+  assert.equal(after.arrearsSince, "2025-10-01");
+  // Two years on it is still there.
+  assert.equal(balances(P.rentPosition(t, paid, "2028-03-01")).arrears, 3000000);
+  // A payment in the new year clears the oldest rent first.
+  const later = balances(P.rentPosition(t, [...paid, receipt(t, "2026-03-05", 500000)], "2026-03-10"));
+  assert.equal(later.arrears, 100000);
+  assert.equal(later.arrearsSince, "2026-03-01");
+});
+
+test("credit carries forward, and an ended tenancy still owes", () => {
+  const t = make("tenancies", { property: "PR-1", tenant: "C", rent: 120000, rentFrequency: "yearly", startDate: "2025-01-01", rentTrackedFrom: "2025-01-01" });
+  const pos = balances(P.rentPosition(t, [receipt(t, "2025-01-01", 150000)], "2026-01-01"));
+  assert.equal(pos.broughtForward, -30000);
+  assert.equal(pos.arrears, 90000);
+  assert.equal(balances(P.rentPosition(t, [receipt(t, "2025-01-01", 300000)], "2026-01-01")).credit, 60000);
+  const ended = make("tenancies", { property: "PR-1", tenant: "E", rent: 120000, rentFrequency: "yearly", startDate: "2023-01-01", endDate: "2024-01-01", status: "ended", rentTrackedFrom: "2023-01-01" });
+  assert.equal(balances(P.rentPosition(ended, [], TODAY)).arrears, 120000);
+});
+
+test("tracking from mid-tenancy, with and without a start date", () => {
+  const t = make("tenancies", { property: "PR-1", tenant: "T", rent: 120000, rentFrequency: "monthly", startDate: "2010-06-15", rentTrackedFrom: "2025-11-01" });
+  // 15 Nov 2025 to 15 Dec 2026 is 14 periods.
+  assert.equal(balances(P.rentPosition(t, [], TODAY)).arrears, 140000);
+  const n = make("tenancies", { property: "PR-1", tenant: "N", rent: 120000, rentFrequency: "monthly", rentTrackedFrom: "2025-11-01" });
+  assert.equal(balances(P.rentPosition(n, [], TODAY)).arrears, 140000);
+  assert.equal(P.rentPosition(n, [], TODAY).broughtForward, 20000);
+});
+
+test("a rent increase does not reprice rent already due", () => {
+  const reg = E.REGISTERS.tenancies;
+  const ctx = fakeCtx({}, "2026-07-10");
+  const t = make("tenancies", { property: "PR-1", tenant: "I", rent: 120000, rentFrequency: "monthly", startDate: "2025-01-01", rentTrackedFrom: "2025-01-01" });
+  const paid = [];
+  for (let k = 0; k < 18; k++) paid.push(receipt(t, core.addMonthsExact("2025-01-01", k), 10000));
+  assert.equal(P.rentPosition(t, paid, "2026-06-30").arrears, 0);
+
+  const up = core.update(reg, t, { rent: 180000, lastIncrease: "2026-07-01" }, "t", { ctx });
+  assert.deepEqual(up.pastRents, ["2026-07-01, 1200.00"]);
+  assert.match(up.history.at(-1).detail, /Earlier rents/);
+  assert.equal(P.rentPosition(up, paid, "2026-06-30").arrears, 0);
+  assert.equal(balances(P.rentPosition(up, paid, "2026-07-10")).arrears, 15000);
+
+  // Correcting the new rent the same day keeps the original old rent.
+  const fixed = core.update(reg, { ...up }, { rent: 150000, lastIncrease: "2026-07-01" }, "t", { ctx: fakeCtx({}, "2026-07-01") });
+  assert.deepEqual(fixed.pastRents, ["2026-07-01, 1200.00"]);
+  // A second increase adds a second line; with no date given it runs from today.
+  const twice = core.update(reg, up, { rent: 240000 }, "t", { ctx: fakeCtx({}, "2027-07-01") });
+  assert.deepEqual(twice.pastRents, ["2026-07-01, 1200.00", "2027-07-01, 1800.00"]);
+  assert.deepEqual(["2026-06-30", "2026-07-01", "2027-06-30", "2027-07-01"].map((d) => P.rentOn(twice, d)), [120000, 180000, 180000, 240000]);
+  // Taking the line out by hand is respected, and nothing is kept before recording starts.
+  assert.deepEqual(core.update(reg, up, { pastRents: [], rent: 130000 }, "t", { ctx }).pastRents, []);
+  const untracked = make("tenancies", { property: "PR-1", tenant: "U", rent: 120000, rentTrackedFrom: null });
+  assert.ok(!(core.update(reg, untracked, { rent: 130000 }, "t", { ctx }).pastRents || []).length);
+
+  // Direct Debit asks for the same amounts.
+  const { periodsInMonth } = require("../api/_lib/estate/directdebit").helpers;
+  assert.equal(periodsInMonth(up, "2026-06")[0].amount, 10000);
+  assert.equal(periodsInMonth(up, "2026-07")[0].amount, 15000);
+});
+
+test("earlier rents are checked, and a missing one is flagged", async () => {
+  const base = { property: "PR-1", tenant: "W", rent: 120000, startDate: "2025-01-01", rentTrackedFrom: "2025-01-01", lastIncrease: "2026-02-01" };
+  assert.throws(() => make("tenancies", { ...base, pastRents: "last year 900" }), /Earlier rents line 1/);
+  assert.throws(() => make("tenancies", { ...base, pastRents: "2026-02-31, 900" }), /must be a date/);
+  assert.throws(() => make("tenancies", { ...base, pastRents: "2026-02-01, 900\n2026-02-01, 800" }), /same date twice/);
+  const derive = (t) => E.REGISTERS.tenancies.derive(t, fakeCtx({}));
+  assert.ok((await derive(make("tenancies", base)))._warnings.some((w) => /Add it under Earlier rents/.test(w)));
+  const ok = make("tenancies", { ...base, pastRents: "2026-02-01, £1,000.50" });
+  assert.deepEqual(ok.pastRents, ["2026-02-01, 1000.50"]);
+  assert.ok(!(await derive(ok))._warnings.some((w) => /Earlier rents/.test(w)));
+  assert.ok((await derive(make("tenancies", { ...base, status: "ended" })))._warnings.some((w) => /no end date/.test(w)));
+});
+
+test("statement opens with the balance brought forward; the letter lists old periods", async () => {
+  const t = make("tenancies", { property: "PR-1", tenant: "S", status: "current", rent: 120000, rentFrequency: "monthly", startDate: "2025-01-01", rentTrackedFrom: "2025-11-01" });
+  const ctx = fakeCtx({ tenancies: [t], properties: [], rentReceipts: [receipt(t, "2025-11-01", 10000), receipt(t, "2026-02-01", 5000)] }, "2026-02-10");
+  const s = await P.notice({ tenancy: t.id, type: "statement" }, ctx);
+  assert.deepEqual(s.lines[0], { date: "2026-01-01", text: "Balance brought forward", charge: 10000, paid: 0, balance: 10000 });
+  assert.equal(s.balance, 25000);
+  assert.equal(s.lines.at(-1).balance, s.totals.arrears);
+  const a = await P.notice({ tenancy: t.id, type: "arrears" }, ctx);
+  assert.deepEqual(a.periods.map((p) => [p.date, p.outstanding]), [["2025-12-01", 5000], ["2026-01-01", 10000], ["2026-02-01", 10000]]);
+  assert.equal(a.periods.reduce((x, p) => x + p.outstanding, 0), a.amount);
 });
 
 test("tenancy warnings and flags", async () => {
@@ -383,7 +486,7 @@ test("rent statement and arrears letter", async () => {
   assert.equal(s.lines.length, 5);
   assert.deepEqual(s.lines.map((l) => l.balance), [10000, 0, 10000, 5000, 15000]);
   assert.equal(s.balance, 15000);
-  assert.deepEqual(s.totals, { due: 30000, received: 15000, arrears: 15000, credit: 0 });
+  assert.deepEqual(s.totals, { broughtForward: 0, due: 30000, received: 15000, arrears: 15000, credit: 0 });
   assert.equal(s.property.address, "1 Test Lane, LA11 6ZZ");
 
   const a = await P.notice({ tenancy: t.id, type: "arrears" }, ctx);

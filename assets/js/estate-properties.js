@@ -182,7 +182,7 @@
         h("tbody", null, d.lines.map(function (l) {
           return h("tr", null, h("td", { text: longDate(l.date) }), h("td", { text: l.text }), num(l.charge ? A.money(l.charge) : ""), num(l.paid ? A.money(l.paid) : ""), num(A.money(l.balance)));
         })),
-        h("tfoot", null, h("tr", null, h("td", { colspan: "2", text: "Total" }), num(A.money(d.totals.due)), num(A.money(d.totals.received)), num(A.money(d.balance))))),
+        h("tfoot", null, h("tr", null, h("td", { colspan: "2", text: "Total" }), num(A.money(d.totals.due + Math.max(0, d.totals.broughtForward))), num(A.money(d.totals.received + Math.max(0, -d.totals.broughtForward))), num(A.money(d.balance))))),
       h("p", { text: d.totals.arrears ? "Balance owing: " + A.money(d.totals.arrears) + "." : d.totals.credit ? "In credit by " + A.money(d.totals.credit) + "." : "Nothing owing." }),
       d.notes.map(function (n) { return h("p", { class: "small", text: n }); }));
   }
@@ -286,6 +286,7 @@
         h("h3", { text: "Rent position" }),
         r.tracked === false && rec.rent ? h("p", { class: "info-box", text: "Receipts are not being recorded for this tenancy yet, so arrears are not worked out. Edit the tenancy and set \"Receipts recorded from\" to the first date you start entering rent received here." }) : null,
         h("div", { class: "stats" },
+          r.broughtForward ? A.stat(A.money(Math.abs(r.broughtForward)), r.broughtForward > 0 ? "owed, brought forward" : "credit, brought forward") : null,
           A.stat(A.money(r.rentDueToDate || 0), "due this rent year"),
           A.stat(A.money(r.receivedToDate || 0), "received"),
           A.stat(r.arrears ? A.money(r.arrears) : 0, "arrears", true),
@@ -315,6 +316,9 @@
 
   function num(text) { return h("td", { class: "num", text: text }); }
 
+  // A balance brought forward can be a credit.
+  function money(p) { return p < 0 ? A.money(-p) + " credit" : A.money(p || 0); }
+
   function rentRollPage() {
     var kind = A.select("kind", [["", "All kinds"]].concat(KINDS), "");
     var type = A.select("type", [["", "All types"]].concat(TYPES), "");
@@ -330,7 +334,8 @@
         A.append(holder,
           h("div", { class: "stats" }, A.stat(t.count, "current tenancies"), A.stat(A.money(t.net), "rent a year, net"),
             A.stat(A.money(t.vat), "VAT a year"), A.stat(A.money(t.gross), "gross a year"),
-            A.stat(A.money(t.due), "due this rent year"), A.stat(A.money(t.received), "received"), A.stat(t.arrears ? A.money(t.arrears) : 0, "arrears", true)),
+            A.stat(money(t.broughtForward), "brought forward"), A.stat(A.money(t.due), "due this rent year"), A.stat(A.money(t.received), "received"), A.stat(t.arrears ? A.money(t.arrears) : 0, "arrears", true),
+            t.credit ? A.stat(A.money(t.credit), "held in credit") : null),
           h("h2", { text: "By type" }),
           h("div", { class: "table-wrap" }, h("table", null,
             h("thead", null, h("tr", null, h("th", { text: "Type" }), h("th", { class: "num", text: "Tenancies" }), h("th", { class: "num", text: "Rent a year" }), h("th", { class: "num", text: "Arrears" }))),
@@ -339,19 +344,19 @@
             })))),
           h("h2", { text: "Tenancies" }),
           roll.rows.length ? h("div", { class: "table-wrap" }, h("table", null,
-            h("thead", null, h("tr", null, ["Property", "Tenant", "Type", "Rent a year", "VAT", "Due", "Received", "Arrears", "Next due"].map(function (x, i) {
-              return h("th", { class: i >= 3 && i <= 7 ? "num" : null, text: x });
+            h("thead", null, h("tr", null, ["Property", "Tenant", "Type", "Rent a year", "VAT", "Brought forward", "Due", "Received", "Arrears", "Next due"].map(function (x, i) {
+              return h("th", { class: i >= 3 && i <= 8 ? "num" : null, text: x });
             }))),
             h("tbody", null, roll.rows.map(function (r) {
               return h("tr", { class: "click", onclick: function () { location.hash = "#/reg/tenancies/" + r.id; } },
                 h("td", { text: r.propertyName }),
                 h("td", null, r.tenant, r.toConfirm ? [" ", h("span", { class: "pill requested", text: "To confirm" })] : null, r.staffHousing ? h("div", { class: "small muted", text: "Staff housing" }) : null),
                 h("td", { text: typeName(r.tenancyType) }),
-                num(A.money(r.rent)), num(r.vat ? A.money(r.vat) : "-"), num(A.money(r.rentDueToDate)), num(A.money(r.receivedToDate)),
+                num(A.money(r.rent)), num(r.vat ? A.money(r.vat) : "-"), num(r.broughtForward ? money(r.broughtForward) : "-"), num(A.money(r.rentDueToDate)), num(A.money(r.receivedToDate)),
                 h("td", { class: "num" }, r.arrears ? h("span", { class: "pill declined owed", text: A.money(r.arrears) }) : "-"),
                 h("td", { text: r.nextRentDue ? A.date(r.nextRentDue) : "-" }));
             })),
-            h("tfoot", null, h("tr", null, h("td", { colspan: "3", text: "Total" }), num(A.money(t.rent)), num(A.money(t.vat)), num(A.money(t.due)), num(A.money(t.received)), num(A.money(t.arrears)), h("td"))))) :
+            h("tfoot", null, h("tr", null, h("td", { colspan: "3", text: "Total" }), num(A.money(t.rent)), num(A.money(t.vat)), num(money(t.broughtForward)), num(A.money(t.due)), num(A.money(t.received)), num(A.money(t.arrears)), h("td"))))) :
             h("p", { class: "muted", text: "No current tenancies match." }));
       }).catch(function (e) { holder.textContent = e.message; });
     }
@@ -362,7 +367,7 @@
       A.show(
         h("div", { class: "bar" }, h("h1", { text: "Rent roll" }), csv),
         UI.tabs("rentroll"),
-        h("p", { class: "muted", text: "Every current tenancy with its rent. Rent is due in advance on each period date; arrears are rent due so far this rent year less rent received. Rent is shown net; VAT at 20% is added where the property is opted to tax." }),
+        h("p", { class: "muted", text: "Every current tenancy with its rent. Rent is due in advance on each period date; arrears are any balance brought forward plus rent due so far this rent year, less rent received. A tenant in credit does not reduce another's arrears. Rent is shown net; VAT at 20% is added where the property is opted to tax." }),
         h("div", { class: "row" }, A.field("Kind", kind), A.field("Type", type)),
         h("br"), holder);
       load();
