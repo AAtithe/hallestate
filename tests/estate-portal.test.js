@@ -24,6 +24,9 @@ const Perm = require("../api/_lib/permissions");
 const docstore = require("../api/_lib/docstore");
 const { store } = require("../api/_lib/store");
 
+// These scenarios are written around fixed dates, so the clock stands still.
+test.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+
 // Until the lead adds "portal" to index.js MODULES and the permission maps.
 if (!E.MODULES.some((m) => m.name === "portal")) {
   E.MODULES.push({ name: "portal", ...PT });

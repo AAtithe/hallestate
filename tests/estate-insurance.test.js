@@ -7,6 +7,9 @@ const assert = require("node:assert/strict");
 const E = require("../api/_lib/estate");
 const INS = require("../api/_lib/estate/insurance");
 
+// These scenarios are written around fixed dates, so the clock stands still.
+test.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+
 const polReg = E.REGISTERS.policies;
 const TODAY = "2026-12-20";
 

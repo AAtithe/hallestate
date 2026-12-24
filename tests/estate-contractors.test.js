@@ -30,6 +30,10 @@ if (!E.MODULES.some((m) => m.name === "contractors")) {
 for (const r of ["contractors", "jobSheets"]) if (!Perm.REGISTER_GROUP[r]) Perm.REGISTER_GROUP[r] = "maintenance";
 if (!Perm.MODULE_GROUP.contractors) Perm.MODULE_GROUP.contractors = "maintenance";
 
+// The scenarios below are written around one day, so the clock stands still on
+// it. Without this the file starts failing as its booking dates go past.
+test.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+
 let owner;
 const api = (r, opts = {}) => H.estate(r, { ...opts, cookie: owner });
 const pub = (r, opts = {}) => H.estate(r, opts);

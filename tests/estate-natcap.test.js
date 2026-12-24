@@ -12,6 +12,9 @@ const NC = require("../api/_lib/estate/natcap");
 const E = require("../api/_lib/estate");
 const Perm = require("../api/_lib/permissions");
 
+// These scenarios are written around fixed dates, so the clock stands still.
+test.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+
 // Until the lead adds "natcap" to index.js MODULES and the permission maps,
 // put it in place here the same way, before the router is first loaded.
 if (!E.MODULES.some((m) => m.name === "natcap")) {

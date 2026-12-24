@@ -6,6 +6,9 @@ const assert = require("node:assert/strict");
 const E = require("../api/_lib/estate");
 const EV = require("../api/_lib/estate/evidence");
 
+// These scenarios are written around fixed dates, so the clock stands still.
+test.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+
 const evReg = E.REGISTERS.evidence;
 
 function fakeCtx(today, data) {
