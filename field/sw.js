@@ -26,7 +26,7 @@ const SHELL = "field-shell-v1";
 const DATA = "field-data-v1";
 const TILES = "field-tiles-v1";
 const KEEP = [SHELL, DATA, TILES];
-const SHELL_FILES = ["/field/", "/assets/js/field.js", "/assets/css/field.css", "/field/manifest.webmanifest"];
+const SHELL_FILES = ["/field/", "/assets/js/wca-rules.js", "/assets/js/field.js", "/assets/css/field.css", "/field/manifest.webmanifest"];
 const DATA_KEY = "/api/estate/?r=fielddata";
 const TILE_HOST = "https://tile.openstreetmap.org";
 const MAX_TILES = 2000;

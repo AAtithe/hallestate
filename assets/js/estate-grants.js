@@ -127,7 +127,7 @@
     var years = (rel.schedule || []).length;
     return h("p", null, btn, " ", h("span", { class: "small muted", text: missing
       ? "Needs start and end dates and an annual payment."
-      : "One per agreement year (" + years + "), dated " + (rec.paymentMonthDay ? "each " + rec.paymentMonthDay : "on the anniversary of the start") + ". Years already there are skipped." }));
+      : "One per agreement year (" + years + "), dated " + (typeof rec.payoutLagDays === "number" ? (rec.payoutLagDays ? rec.payoutLagDays + " days after each agreement year ends" : "on the last day of each agreement year") : rec.paymentMonthDay ? "each " + rec.paymentMonthDay : "on the anniversary of the start") + ". Years already there are skipped." }));
   }
 
   UI.detail.grants = function (rec, rel, reload) {

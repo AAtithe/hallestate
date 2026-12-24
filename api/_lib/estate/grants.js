@@ -62,11 +62,14 @@ function agreementYears(g) {
   return out;
 }
 
-// When the payment for an agreement year is expected. By default the
+// When the payment for an agreement year is expected. payoutLagDays counts
+// from the last day of the agreement year (0 is that day), so it moves with
+// the start. Without it, by default the
 // anniversary of the start (paid in arrears, as RPA usually does). If the
 // grant has a usual payment date ("MM-DD"), the first such date after the
 // agreement year begins.
 function paymentDate(g, y) {
+  if (typeof g.payoutLagDays === "number") return addDays(y.fullTo, g.payoutLagDays - 1);
   const md = g.paymentMonthDay;
   if (!md) return y.fullTo;
   const year = Number(y.from.slice(0, 4));
@@ -179,6 +182,10 @@ async function deriveGrant(g, ctx) {
     const late = overduePayments(payments, g.id, today);
     if (late.length) warnings.push(`${late.length} expected payment${late.length > 1 ? "s" : ""} not received after ${OVERDUE_PAYMENT_DAYS} days.`);
   }
+  if (inPlay && g.datesAssumed) {
+    warnings.push("The start date is assumed. Move it on the Work programme page once it is confirmed.");
+    if (!flag) flag = "Dates assumed";
+  }
   if (!flag && g.toConfirm) flag = "To confirm";
   out._warnings = warnings;
   if (flag) out._flag = flag;
@@ -267,9 +274,11 @@ const grantsReg = {
     { key: "status", label: "Status", type: "select", options: STATUSES },
     { key: "starts", label: "Starts", type: "date" },
     { key: "ends", label: "Ends", type: "date" },
+    { key: "datesAssumed", label: "Dates assumed", type: "bool", help: "The start is a planning date, not one the paying body has confirmed. To move it, use the Work programme page so everything else moves too." },
     { key: "annualPayment", label: "Annual payment", type: "money", group: "Money" },
     { key: "totalValue", label: "Total value", type: "money", group: "Money" },
     { key: "paymentMonthDay", label: "Usual payment date", type: "text", group: "Money", help: "Month and day, e.g. 03-31. Blank uses the anniversary of the start date." },
+    { key: "payoutLagDays", label: "Payout, days after the agreement year ends", type: "number", min: -364, max: 1000, group: "Money", help: "0 is the last day of the agreement year. Moves with the start date, and is used instead of the usual payment date." },
     { key: "nextClaimDue", label: "Next claim due", type: "date", group: "Claims" },
     { key: "claimWindow", label: "Claim window", type: "text", group: "Claims", placeholder: "e.g. annual claim on the Rural Payments service" },
     { key: "sbi", label: "SBI", type: "text", group: "Claims" },

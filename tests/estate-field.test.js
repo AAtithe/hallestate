@@ -139,7 +139,7 @@ test("fielddata: lean parcels with grants and compartments, no rents or tenants,
   const res = await api("fielddata");
   assert.equal(res.status, 200, JSON.stringify(res.body));
   const d = res.body;
-  assert.deepEqual(d.can, { evidence: true, "tree-safety": true, felling: true, hazard: true, note: true });
+  assert.deepEqual(d.can, { evidence: true, "woodland-plot": true, "tree-safety": true, felling: true, hazard: true, note: true });
   const lw = d.parcels.find((p) => p.id === lowWood.id);
   assert.deepEqual(lw.grants, [grant.id]);
   assert.equal(lw.rent, undefined);
@@ -297,7 +297,7 @@ test("permissions: grants or land for evidence, maintenance for tree safety, vie
   const maint = await member({ maintenance: "edit" });
   const data = await api("fielddata", { cookie: maint });
   assert.equal(data.status, 200);
-  assert.deepEqual(data.body.can, { evidence: false, "tree-safety": true, felling: false, hazard: true, note: true });
+  assert.deepEqual(data.body.can, { evidence: false, "woodland-plot": false, "tree-safety": true, felling: false, hazard: true, note: true });
   assert.deepEqual(data.body.grants, []);
   assert.equal((await api("fieldsync", { method: "POST", cookie: maint, body: base("evidence", { grant: grant.id, option: "WD2", activity: "x" }) })).status, 403);
   assert.equal((await api("fieldsync", { method: "POST", cookie: maint, body: base("tree-safety", { species: "Oak", risk: "low", action: "monitor" }) })).status, 200);
