@@ -268,6 +268,30 @@ Settings for these (all optional until used):
 - Job sheet links: `ESTATE_ADMIN_URL`.
 - Aerial map: `MAP_AERIAL_URL` (https, with `{z}`, `{x}`, `{y}`), `MAP_AERIAL_ATTRIBUTION`, `MAP_AERIAL_MAX_ZOOM`; add the tile host to `img-src` in `scripts/sync.py`.
 
+### Work programme and moving dates
+
+`#/programme` holds what each agreement needs done, by agreement year and season, and works the dates out from the agreement's start each time. No due date is stored.
+
+- Move the dates: change the start or the first payout, see what would move, then save. Work, expected payments, evidence years, the end date and unstarted woodland assessments all follow. Assessments are put back into the leaves-on season (10 May to 30 September) inside the first agreement year.
+- Mark dates as assumed until the paying body confirms them. The grant, the calendar and the overview all say so.
+- "Load the woodland work list" adds the usual Higher Tier work, marked to confirm. Seasons are good practice; the signed agreement wins.
+- Once a payment has been received the start can't be moved.
+
+### Woodland condition assessments
+
+`#/woodcondition` plans, records and scores a Woodland Condition Assessment for every wood in a stewardship agreement, using the method on the [Sylva site](https://woodlandcondition.sylva.org.uk/).
+
+1. Load the woodland parcels on the Land page and list them on the grant.
+2. Plan the assessments: start, finish, surveyors and plots a day. The dates default to when the leaves are on. "Leave out" drops slivers that belong with the wood next door.
+3. On each assessment, press Check against MAGIC data. It finds the SSSI units with Natural England's own condition and date, Special Areas of Conservation, ancient woodland and the favourable land cover within 5.6 km.
+4. In the wood, open the field app and choose Woodland plot. It works with no signal. Everyone recording plots needs edit access to Grants.
+5. Finish the desk and walk answers on the assessment. It can't be marked finished, and shows no score, until every answer is in.
+6. Send the results on: a summary for the officers, the plot answers to key into Sylva, and a GeoJSON map file.
+
+MAGIC is a viewer and can't be written to, so step 6 is how results reach the bodies that publish there. Only a rectangle around the wood is sent to Natural England's open data service, never a name, SBI or agreement number.
+
+The questions and thresholds are in `assets/js/wca-rules.js`, shared by the office, the field app and the server. They were read from the Sylva app in December 2026; compare one finished wood with Sylva's own score before relying on them. Boundary files and the SBI are private: load them through the Land page, never commit them.
+
 ### Team and access
 
 Each person has their own sign-in and a role. Owners see and change everything and manage the team. Members have a permission for each of eleven groups, set to none, view or edit: Halecat bookings, Firewood, Orchards shop, Lettings (properties, tenancies, rent reviews, leases, cases and communications), Maintenance (repairs, inspections, planned maintenance), Compliance (certificates, obligations, insurance), Land, Grants, Finance (rent received, Xero, takings, customers, exports), Governance (risks, decisions, board pack) and People (staff records). The server enforces it on every request; menus show only what the person can use. A document opens only for someone who can view every record it is attached to.

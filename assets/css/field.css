@@ -649,3 +649,5 @@ body.bright .attr { background: #fff; color: #000; }
   .sheet--capture, .sheet--queue { left: 50%; width: 640px; margin-left: -320px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
   .sheet--parcel, .sheet--menu { left: 50%; width: 520px; margin-left: -260px; }
 }
+
+.plot__head { margin: 22px 0 8px; padding-top: 14px; border-top: 1px solid var(--line, #ddd); font-size: 15px; font-weight: 700; }
