@@ -24,6 +24,8 @@ const core = require("./core");
 const W = require("../../../assets/js/wca-rules");
 const { WHERE_FIELDS, validateWhere } = require("./field");
 const { store } = require("../store");
+const S = require("./season");
+const grantDates = require("./grants").helpers;
 
 const YES_NO = W.YES_NO;
 const MAX_PLOTS_PER_DAY = 30;
@@ -40,11 +42,7 @@ const pct = (key, label, group, help) => ({ key, label, type: "number", min: 0, 
 const yn = (key, label, group, help) => ({ key, label, type: "select", options: YES_NO, group, help });
 const tick = (key, label, group) => ({ key, label, type: "bool", group });
 
-function addDays(iso, n) {
-  const t = new Date(`${iso}T00:00:00Z`);
-  t.setUTCDate(t.getUTCDate() + n);
-  return t.toISOString().slice(0, 10);
-}
+const { addDays, nextWorkday } = S;
 
 async function plotsOf(surveyId, ctx) {
   return live(await ctx.load("woodlandPlots")).filter((p) => p.survey === surveyId);
@@ -77,7 +75,7 @@ const surveys = {
     { key: "grant", label: "Grant", type: "ref", ref: "grants", group: "Plan" },
     { key: "parcel", label: "Parcel", type: "ref", ref: "parcels", group: "Plan" },
     { key: "compartments", label: "Compartments", type: "text", max: 300, group: "Plan" },
-    { key: "plannedFor", label: "Planned for", type: "date", group: "Plan", help: "April to October, when ground flora can be read." },
+    { key: "plannedFor", label: "Planned for", type: "date", group: "Plan", help: "Best with the leaves on, 10 May to 30 September. April to October at the outside." },
     { key: "surveyor", label: "Surveyor", type: "text", max: 120, group: "Plan" },
     { key: "plotsNeeded", label: "Plots needed", type: "number", min: 5, max: 100, group: "Plan", help: "Five, or ten for a wood of 30 hectares or more or one that varies. Left blank, worked out from the area." },
     { key: "completedOn", label: "Finished on", type: "date", group: "Plan", help: "Only accepted once every answer is in." },
@@ -109,6 +107,7 @@ const surveys = {
     const stage = stageOf(rec, sc);
     const warnings = [];
     if (rec.plannedFor && !rec.completedOn && !W.inSeason(rec.plannedFor)) warnings.push("Planned outside April to October. Ground flora can't be judged properly then.");
+    else if (rec.plannedFor && !rec.completedOn && !W.leavesOn(rec.plannedFor)) warnings.push("Planned when the leaves are not fully out. Canopy, dieback and species are easier to judge from 10 May to 30 September.");
     const winter = plots.filter((p) => !W.inSeason(p.date)).length;
     if (winter) warnings.push(`${winter} plot${winter === 1 ? " was" : "s were"} recorded outside April to October, so the ground flora answers may not stand.`);
     if (rec.completedOn && !sc.complete) warnings.push(`Marked finished, but answers have since gone missing: ${sc.missing.join("; ")}.`);
@@ -225,19 +224,13 @@ function totals(list) {
 
 async function board({ q, ctx }) {
   const list = await rows(ctx, q && q.grant ? String(q.grant) : null);
-  const grants = live(await ctx.load("grants")).filter((g) => g.status !== "ended").map((g) => ({ id: g.id, title: g.title || g.agreementNumber || g.id }));
+  const grants = live(await ctx.load("grants")).filter((g) => g.status !== "ended").map((g) => ({ id: g.id, title: g.title || g.agreementNumber || g.id, datesAssumed: Boolean(g.datesAssumed), window: surveyWindow(g, ctx.today) }));
   return { today: ctx.today, surveys: list, totals: totals(list), grants, plotsPerDay: PLOTS_PER_DAY };
 }
 
 // --------------------------------------------------------------------------
 // The schedule
 // --------------------------------------------------------------------------
-
-function nextWorkday(iso) {
-  let d = iso;
-  while ([0, 6].includes(new Date(`${d}T00:00:00Z`).getUTCDay())) d = addDays(d, 1);
-  return d;
-}
 
 // Walks forward from `iso` by half days worked, Monday to Friday.
 function advance(slot, halves) {
@@ -252,6 +245,54 @@ function advance(slot, halves) {
   return { date, half };
 }
 
+// Shares woods out in the order given: each goes to its own surveyor if it has
+// one, else to whoever is free first.
+function share(items, people, from, perDay) {
+  const free = people.map((who) => ({ who, date: nextWorkday(from), half: 0 }));
+  for (const it of items) {
+    const next = free.find((f) => it.surveyor && f.who === it.surveyor) || free.reduce((m, f) => (f.date < m.date || (f.date === m.date && f.half < m.half) ? f : m));
+    const halves = Math.max(1, Math.ceil((it.plotsNeeded / perDay) * 2));
+    const last = advance(next, halves - 1);
+    Object.assign(it, { plannedFor: next.date, until: last.date, days: halves / 2, surveyor: next.who });
+    Object.assign(next, advance(next, halves));
+  }
+  return items;
+}
+
+// The best dates for an agreement's assessments: leaves on, inside its first
+// year, not in the past. Null without dates or once the year has gone.
+function surveyWindow(g, today, days = 1) {
+  const y = grantDates.agreementYears(g)[0];
+  if (!y) return null;
+  const from = y.from > today ? y.from : today;
+  const w = from < y.to ? S.leafOn(from, addDays(y.to, -1), days) : null;
+  return w ? { from: w.from, to: w.to } : null;
+}
+
+// Where unfinished assessments go if the agreement has these dates. Ones that
+// already sit in the leaves-on window, or have plots recorded, are left be.
+async function replan(g, ctx) {
+  const started = new Set(live(await ctx.load("woodlandPlots")).map((p) => p.survey));
+  const open = live(await ctx.load("woodlandSurveys")).filter((s) => s.grant === g.id && !s.completedOn && s.plannedFor && !started.has(s.id));
+  if (!open.length) return { moves: [], late: 0, window: null };
+  open.sort((a, b) => a.plannedFor.localeCompare(b.plannedFor) || (b.areaHa || 0) - (a.areaHa || 0));
+  const people = [...new Set(open.map((s) => s.surveyor || null))];
+  const items = open.map((s) => ({ id: s.id, name: s.name, was: s.plannedFor, surveyor: s.surveyor || null, plotsNeeded: s.plotsNeeded || W.plotsNeeded(s.areaHa) }));
+  const need = Math.max(...people.map((p) => items.filter((i) => i.surveyor === p).reduce((n, i) => n + Math.max(0.5, Math.ceil((i.plotsNeeded / PLOTS_PER_DAY) * 2) / 2), 0)));
+  const w = surveyWindow(g, ctx.today, Math.ceil(need));
+  if (!w || items.every((i) => i.was >= w.from && i.was <= w.to)) return { moves: [], late: 0, window: w };
+  share(items, people, w.from, PLOTS_PER_DAY);
+  return { moves: items.filter((i) => i.plannedFor !== i.was).map((i) => ({ id: i.id, name: i.name, from: i.was, to: i.plannedFor })), late: items.filter((i) => i.until > w.to).length, window: w };
+}
+
+async function saveReplan(plan, user, ctx) {
+  const col = require("./index").collection("woodlandSurveys");
+  for (const m of plan.moves) {
+    const rec = await store.get(col, m.id);
+    if (rec && !rec.completedOn) await store.put(col, core.update(surveys, rec, { plannedFor: m.to }, user.email, { ctx }));
+  }
+}
+
 async function schedule({ user, body, ctx }) {
   const b = body || {};
   const g = live(await ctx.load("grants")).find((x) => x.id === String(b.grant || ""));
@@ -260,6 +301,7 @@ async function schedule({ user, body, ctx }) {
   const to = core.cleanValue({ label: "Finish by", type: "date", required: true }, b.to);
   if (to < from) core.fail("The finish date is before the start.");
   if (!W.inSeason(from) || !W.inSeason(to) || from.slice(0, 4) !== to.slice(0, 4)) core.fail("Plan the work between April and October of one year. Ground flora can't be judged outside those months.");
+  if (g.starts && from < g.starts) core.fail(`The agreement ${g.datesAssumed ? "is assumed to start" : "starts"} on ${g.starts}. Plan the assessments after that.`);
   const perDay = core.cleanValue({ label: "Plots a day", type: "number", min: 1, max: MAX_PLOTS_PER_DAY, required: true }, b.plotsPerDay || PLOTS_PER_DAY);
   const people = core.cleanValue({ label: "Surveyors", type: "list", max: 120 }, b.surveyors);
   if (people.length > 10) core.fail("At most ten surveyors.");
@@ -287,17 +329,10 @@ async function schedule({ user, body, ctx }) {
   }
   // The biggest woods first, while there is still slack for bad weather.
   items.sort((x, y) => y.areaHa - x.areaHa || x.name.localeCompare(y.name));
-  const free = people.map((who) => ({ who, date: nextWorkday(from), half: 0 }));
-  for (const it of items) {
-    const next = free.reduce((m, f) => (f.date < m.date || (f.date === m.date && f.half < m.half) ? f : m));
-    const halves = Math.max(1, Math.ceil((it.plotsNeeded / perDay) * 2));
-    const last = advance(next, halves - 1);
-    Object.assign(it, { plannedFor: next.date, until: last.date, days: halves / 2, surveyor: next.who });
-    Object.assign(next, advance(next, halves));
-  }
+  share(items, people, from, perDay);
   const late = items.filter((i) => i.until > to);
   const result = {
-    grant: { id: g.id, title: g.title || g.id }, items, alreadyPlanned: woods.length - items.length - noArea.length - left, leftOut: left, noArea, late: late.length,
+    grant: { id: g.id, title: g.title || g.id }, items, alreadyPlanned: woods.length - items.length - noArea.length - left, leftOut: left, leavesOff: items.filter((i) => !W.leavesOn(i.plannedFor) || !W.leavesOn(i.until)).length, noArea, late: late.length,
     plots: items.reduce((s, i) => s + i.plotsNeeded, 0), days: items.reduce((s, i) => s + i.days, 0), hectares: Math.round(items.reduce((s, i) => s + i.areaHa, 0) * 10) / 10,
     finishes: items.reduce((m, i) => (i.until > m ? i.until : m), ""), committed: false,
   };
@@ -444,4 +479,7 @@ module.exports = {
   summary: async (ctx) => totals(await rows(ctx)),
   related,
   fieldSurveys,
+  replan,
+  saveReplan,
+  surveyWindow,
 };

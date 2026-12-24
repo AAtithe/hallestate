@@ -62,6 +62,13 @@
     return m >= 4 && m <= 10;
   }
 
+  // Surveys go best with leaves on: species, canopy cover, crown dieback and
+  // browsing can all be seen. Bare trees hide most of that.
+  function leavesOn(iso) {
+    var md = String(iso || "").slice(5, 10);
+    return md >= "05-10" && md <= "09-30";
+  }
+
   function band(total) { return total < 26 ? "poor" : total < 36 ? "moderate" : "good"; }
 
   // The answers a plot still lacks, in the order of the form.
@@ -176,6 +183,6 @@
   return {
     SYLVA_URL: SYLVA_URL, MAGIC_URL: MAGIC_URL, YES_NO: YES_NO, WOOD_TYPES: WOOD_TYPES, PESTS: PESTS,
     NATIVE_SPECIES: NATIVE_SPECIES, INVASIVES: INVASIVES, INDICATORS: INDICATORS,
-    plotsNeeded: plotsNeeded, inSeason: inSeason, band: band, plotMissing: plotMissing, surveyMissing: surveyMissing, score: score,
+    plotsNeeded: plotsNeeded, inSeason: inSeason, leavesOn: leavesOn, band: band, plotMissing: plotMissing, surveyMissing: surveyMissing, score: score,
   };
 });

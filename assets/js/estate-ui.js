@@ -189,7 +189,7 @@
     ["Finance", ["finance"]],
     ["Land", ["land", "parcels", "fieldapp", "woodcondition", "woodlandSurveys", "fieldRecords", "treeSafety", "natcap", "carbonProjects", "bngSites", "schemeOptions", "timberInventory", "natcaprates"]],
     ["Compliance", ["gaps", "certificates", "obligations", "insurance"]],
-    ["Grants", ["grants", "grantincome", "evidence"]],
+    ["Grants", ["grants", "programme", "grantincome", "evidence"]],
     ["Governance", ["risks", "decisions"]],
     ["Tax", ["tax", "heritageUndertakings", "optionsToTax"]],
     ["Data", ["library", "documents", "import", "spreadsheets", "xero"]],
@@ -251,7 +251,7 @@
     jobsheets: ["maintenance"], contractors: ["maintenance"], jobSheets: ["maintenance"], treeSafety: ["maintenance"],
     portal: ["lettings"], mailunfiled: ["lettings"], portalAccess: ["lettings"], mailItems: ["lettings"],
     fieldapp: ["land", "grants", "maintenance"], fieldRecords: ["land"], plans: ["land"],
-    woodcondition: ["grants"], woodlandSurveys: ["grants"], woodlandPlots: ["grants"],
+    programme: ["grants"], workItems: ["grants"], woodcondition: ["grants"], woodlandSurveys: ["grants"], woodlandPlots: ["grants"],
     natcap: ["grants"], natcaprates: ["grants"], carbonProjects: ["grants"], carbonUnits: ["grants"], bngSites: ["grants"], bngAllocations: ["grants"], schemeOptions: ["grants"], timberInventory: ["grants"],
     tax: ["owner"], ihtAssets: ["owner"], heritageUndertakings: ["owner"], optionsToTax: ["owner"], taxEntries: ["owner"],
   };

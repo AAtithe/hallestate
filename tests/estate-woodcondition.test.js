@@ -94,18 +94,18 @@ test("the schedule plans one assessment a wood inside the season", async () => {
   await put("parcels", { name: "Small Wood", landUse: "woodland", grants: ["GR-WOODS"], geometry: JSON.stringify(square(-1.52, 52, 200)) }, "LP-SMALL");
   await put("parcels", { name: "Hay Field", landUse: "meadow", grants: ["GR-WOODS"], geometry: JSON.stringify(square(-1.54, 52, 200)) }, "LP-HAY");
   await put("parcels", { name: "No Edge Wood", landUse: "woodland", grants: ["GR-WOODS"] }, "LP-NONE");
-  const plan = (body) => H.estate("woodlandschedule", { method: "POST", cookie: owner, body: { grant: "GR-WOODS", from: "2027-05-01", to: "2027-05-14", plotsPerDay: 5, surveyors: "Sam", ...body } });
+  const plan = (body) => H.estate("woodlandschedule", { method: "POST", cookie: owner, body: { grant: "GR-WOODS", from: "2027-05-10", to: "2027-05-21", plotsPerDay: 5, surveyors: "Sam", ...body } });
 
   assert.match((await plan({ from: "2027-01-10" })).body.error, /April and October/);
   const dry = (await plan({})).body;
   assert.equal(dry.committed, false);
-  assert.deepEqual(dry.items.map((i) => [i.name, i.plotsNeeded, i.plannedFor, i.until]), [["Big Wood", 10, "2027-05-03", "2027-05-04"], ["Small Wood", 5, "2027-05-05", "2027-05-05"]]); // 1 May is a Saturday
+  assert.deepEqual(dry.items.map((i) => [i.name, i.plotsNeeded, i.plannedFor, i.until]), [["Big Wood", 10, "2027-05-10", "2027-05-11"], ["Small Wood", 5, "2027-05-12", "2027-05-12"]]);
   assert.deepEqual(dry.noArea, ["No Edge Wood"]);
   assert.equal((await H.estate("woodlandboard", { cookie: owner })).body.surveys.length, 0);
   const without = (await plan({ leaveOut: ["LP-SMALL"] })).body;
   assert.deepEqual([without.items.length, without.leftOut, without.alreadyPlanned], [1, 1, 0]);
 
-  const late = await plan({ to: "2027-05-04", commit: true });
+  const late = await plan({ to: "2027-05-11", commit: true });
   assert.equal(late.status, 400);
   assert.match(late.body.error, /1 of the woods would not be done/);
   assert.equal((await plan({ commit: true })).body.committed, true);

@@ -34,11 +34,20 @@
     var f = h("form", null,
       h("div", { class: "row" },
         A.field("Grant", A.select("grant", res.grants.map(function (g) { return [g.id, g.title]; }), "")),
-        A.field("Start", h("input", { type: "date", name: "from", required: true, value: year + "-04-12" })),
-        A.field("Finish by", h("input", { type: "date", name: "to", required: true, value: year + "-10-29" })),
+        A.field("Start", h("input", { type: "date", name: "from", required: true, value: year + "-05-10" })),
+        A.field("Finish by", h("input", { type: "date", name: "to", required: true, value: year + "-09-30" })),
         A.field("Plots a day, each surveyor", h("input", { type: "number", name: "plotsPerDay", min: "1", max: "30", value: String(res.plotsPerDay) }))),
       A.field("Surveyors, one per line", h("textarea", { name: "surveyors", rows: "3" })),
       h("br"), h("button", { type: "submit", text: "Show the schedule" }), err);
+    // Each agreement's own leaves-on window, inside its first year.
+    var note = h("p", { class: "small muted" });
+    function useWindow() {
+      var g = res.grants.filter(function (x) { return x.id === f.elements.grant.value; })[0];
+      if (g && g.window) { f.elements.from.value = g.window.from; f.elements.to.value = g.window.to; }
+      note.textContent = g && g.window ? "Set to when the leaves are on in the agreement's first year" + (g.datesAssumed ? ". The agreement's start is assumed; if it moves, these move too." : ".") : "This agreement has no dates yet. Set them on the Work programme page.";
+    }
+    f.elements.grant.addEventListener("change", useWindow);
+    useWindow();
     function values() {
       var e = f.elements;
       return { grant: e.grant.value, from: e.from.value, to: e.to.value, plotsPerDay: Number(e.plotsPerDay.value), surveyors: e.surveyors.value, leaveOut: leaveOut };
@@ -55,6 +64,7 @@
           h("p", { text: p.items.length + " woods, " + p.hectares + " ha, " + p.plots + " plots, " + p.days + " working days. The last finishes on " + A.date(p.finishes) + "." }),
           p.noArea.length ? h("p", { class: "alert-box", text: "Left out, as they have no boundary or area: " + p.noArea.join(", ") + "." }) : null,
           p.leftOut ? h("p", { class: "info-box" }, p.leftOut + " left out. ", h("a", { href: "#", text: "Put them back", onclick: function (ev) { ev.preventDefault(); leaveOut = []; draw(); } })) : null,
+          p.leavesOff ? h("p", { class: "info-box", text: p.leavesOff + " would fall when the leaves are not fully out." }) : null,
           p.late ? h("p", { class: "alert-box", text: p.late + " would not be done in time. Add a surveyor, start sooner or finish later." }) : null,
           h("div", { class: "table-wrap" }, h("table", null,
             h("thead", null, h("tr", null, ["Wood", "Hectares", "Plots", "Start", "Until", "Surveyor", ""].map(function (t) { return h("th", { text: t }); }))),
@@ -72,7 +82,7 @@
       });
     }
     return h("section", { class: "panel" }, h("h2", { text: "Plan the assessments" }),
-      h("p", { class: "muted", text: "Makes one assessment for each woodland parcel linked to the grant, biggest first. The season is April to October, when ground flora can be read." }), f, preview);
+      h("p", { class: "muted", text: "Makes one assessment for each woodland parcel linked to the grant, biggest first. Surveys go best with the leaves on, 10 May to 30 September." }), note, f, preview);
   }
 
   // ------------------------------------------------------------------------
