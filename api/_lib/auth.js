@@ -334,6 +334,7 @@ module.exports = {
   findUserByEmail,
   findUserById,
   normaliseEmail,
+  ownerFromEnv,
   canSee,
   roleOf,
   mayUse,

@@ -229,14 +229,88 @@ function stamp(now = new Date()) {
 }
 
 // --------------------------------------------------------------------------
+// First run: the first owner
+// --------------------------------------------------------------------------
+//
+// Until anyone owns the backend, the sign-in page offers "Set up the estate
+// office": name, email, password and the set-up code. The site is public, so
+// the code is what stops a stranger who finds the page first from claiming
+// it: ESTATE_SETUP_CODE is set in Vercel, which only the estate's own people
+// can read. The account made is a stored owner with every permission, signed
+// in at once and then taken through two-step set-up. Once one owner exists
+// the route is closed for good, whatever the code; the claim is atomic, so
+// two people racing for it cannot both win.
+
+const SETUP_CLAIM = { col: "setup", id: "first-owner" };
+
+async function hasOwner() {
+  if (auth.ownerFromEnv()) return true;
+  const users = await store.list("users");
+  return users.some((u) => u.role === "owner" && u.active !== false);
+}
+
+function setupCodeMatches(given) {
+  const want = String(process.env.ESTATE_SETUP_CODE || "").trim();
+  if (want.length < 12) return false;
+  // Compare digests, so neither length nor content leaks through timing.
+  const a = crypto.createHash("sha256").update(String(given || "").trim()).digest();
+  const b = crypto.createHash("sha256").update(want).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function firstRunState() {
+  if (!isStoreConfigured()) return { firstRun: false, setupCode: false };
+  const open = !(await hasOwner()) && !(await store.get(SETUP_CLAIM.col, SETUP_CLAIM.id));
+  return { firstRun: open, setupCode: String(process.env.ESTATE_SETUP_CODE || "").trim().length >= 12 };
+}
+
+// --------------------------------------------------------------------------
 // Routes
 // --------------------------------------------------------------------------
 
 const routes = {
   "GET session": async (req, res, user, state) => ({
     user: user ? await describeUser(user, state && state.setupRequired) : null,
-    ready: { database: isStoreConfigured(), signIn: auth.isAuthConfigured(), email: isEmailConfigured(), databaseKind: store.kind, backups: backup.isBlobConfigured() },
+    ready: { database: isStoreConfigured(), signIn: auth.isAuthConfigured(), email: isEmailConfigured(), databaseKind: store.kind, backups: backup.isBlobConfigured(), ...(user ? {} : await firstRunState()) },
   }),
+
+  // body: { code, name, email, password }
+  "POST firstowner": async (req, res) => {
+    if (!auth.isAuthConfigured()) deny(503, "Sign-in is not set up yet. Set ESTATE_SESSION_SECRET in Vercel.");
+    if (!isStoreConfigured()) deny(503, "The estate database is not connected yet.");
+    if (tooMany(req, "firstowner", 5, 15 * 60 * 1000)) deny(429, "Too many attempts. Please wait a few minutes.");
+    if (await hasOwner()) deny(409, "The estate office is already set up. Sign in instead.");
+    if (String(process.env.ESTATE_SETUP_CODE || "").trim().length < 12) deny(503, "Set-up is locked: ESTATE_SETUP_CODE (12 characters or more) is not set in Vercel.");
+    const b = body(req);
+    if (!setupCodeMatches(b.code)) deny(401, "That set-up code is not right.");
+    const email = auth.normaliseEmail(b.email);
+    if (!isValidEmail(email)) deny(400, "Please check the email address.");
+    checkPassword(b.password);
+    const name = String(b.name || "").trim().slice(0, 100);
+    if (!name) deny(400, "Please give your name.");
+    // One winner only, even if two requests arrive together.
+    if (!(await store.insert(SETUP_CLAIM.col, { id: SETUP_CLAIM.id, email, at: new Date().toISOString() }))) {
+      deny(409, "The estate office is already set up. Sign in instead.");
+    }
+    const permissions = Object.fromEntries(P.GROUP_KEYS.map((k) => [k, "edit"]));
+    const created = {
+      id: `u_${crypto.randomBytes(6).toString("hex")}`,
+      email,
+      name,
+      role: "owner",
+      permissions,
+      businesses: P.businessesFor(permissions),
+      passwordHash: auth.hashPassword(b.password),
+      active: true,
+      status: "active",
+      sessionVersion: 0,
+      createdAt: new Date().toISOString(),
+      firstOwner: true,
+    };
+    await store.put("users", created);
+    await audit(created, "set up the estate office", created.email, "first owner, every permission");
+    return signedIn(req, res, created, "first-run set-up");
+  },
 
   "POST login": async (req, res) => {
     if (!auth.isAuthConfigured()) deny(503, "Sign-in is not set up yet. Set ESTATE_SESSION_SECRET in Vercel.");
@@ -747,7 +821,7 @@ for (const [key, fn] of Object.entries(team.publicRoutes || {})) {
   routes[key] = fn;
 }
 
-const OPEN = new Set(["GET session", "POST login", "POST logout", "POST mfa", "POST resetrequest", "POST resetpassword", "GET backup", ...Object.keys(team.publicRoutes || {})]);
+const OPEN = new Set(["GET session", "POST firstowner", "POST login", "POST logout", "POST mfa", "POST resetrequest", "POST resetpassword", "GET backup", ...Object.keys(team.publicRoutes || {})]);
 // All someone may do while they still have to set up two-step sign-in.
 const SETUP_ONLY = new Set(["GET session", "POST logout", "POST mfabegin", "POST mfaenable"]);
 
