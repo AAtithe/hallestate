@@ -327,6 +327,7 @@
   // ------------------------------------------------------------------------
   // 2. The app
   // ------------------------------------------------------------------------
+  var WCA = window.EstateWCA; // assets/js/wca-rules.js, loaded before this file
   var API = "/api/estate/?r=";
   var DB_NAME = "estate-field";
   var CENTRE = { lat: 54.2565, lng: -2.874 };
@@ -338,15 +339,16 @@
   var MAX_PHOTOS = 4;
   var KEEP_SENT_DAYS = 30;
 
-  var TYPE_LABELS = { evidence: "Grant evidence", "tree-safety": "Tree safety", felling: "Felling", hazard: "Hazard", note: "Note" };
+  var TYPE_LABELS = { evidence: "Grant evidence", "tree-safety": "Tree safety", felling: "Felling", hazard: "Hazard", note: "Note", "woodland-plot": "Woodland plot" };
   var TYPE_HELP = {
+    "woodland-plot": "10 metre plot for a condition assessment",
     evidence: "Proof for a stewardship option",
     "tree-safety": "Inspect a tree, rate the risk",
     felling: "Trees felled and volume",
     hazard: "Something dangerous or broken",
     note: "Anything else worth keeping",
   };
-  var TYPE_ORDER = ["evidence", "tree-safety", "felling", "hazard", "note"];
+  var TYPE_ORDER = ["evidence", "woodland-plot", "tree-safety", "felling", "hazard", "note"];
   var LAND_USE = {
     woodland: "Woodland", pasture: "Pasture", meadow: "Meadow", arable: "Arable", "moss-wetland": "Moss and wetland", scrub: "Scrub",
     orchard: "Orchard", "yard-buildings": "Yard and buildings", water: "Water", track: "Track", other: "Other",
@@ -426,7 +428,7 @@
     trash: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
     back: "M15 5l-7 7 7 7",
   };
-  var TYPE_ICONS = { evidence: "leaf", "tree-safety": "tree", felling: "axe", hazard: "warn", note: "note" };
+  var TYPE_ICONS = { evidence: "leaf", "tree-safety": "tree", felling: "axe", hazard: "warn", note: "note", "woodland-plot": "tree" };
   function icon(name, cls) {
     var el = s("svg", { viewBox: "0 0 24 24", class: "icon" + (cls ? " " + cls : ""), "aria-hidden": "true" });
     el.appendChild(s("path", { d: ICONS[name] || "" }));
@@ -1215,6 +1217,9 @@
       var p = parcelById(d.parcel);
       if (p && p.fellingLicence) d.fields.licenceRef = p.fellingLicence;
     }
+    if (type === "woodland-plot") {
+      d.fields = { survey: surveyFor(d.parcel), nativeSpecies: [], invasives: [] };
+    }
     if (type === "evidence") {
       var gs = grantsFor(d.parcel);
       if (gs.length === 1) d.fields.grant = gs[0].id;
@@ -1231,6 +1236,20 @@
     d.locSource = "gps";
     var hit = S.data ? Geo.parcelAt(S.data.parcels, d.lat, d.lng) : null;
     d.parcel = hit ? hit.parcel.id : null;
+  }
+
+  function openSurveys() { return (S.data && S.data.woodlandSurveys) || []; }
+
+  // The assessment for the wood you are standing in, or the only one open.
+  function surveyFor(parcelId) {
+    var list = openSurveys();
+    var hit = list.find(function (x) { return x.parcel && x.parcel === parcelId; }) || (list.length === 1 ? list[0] : null);
+    return hit ? hit.id : "";
+  }
+
+  // Plots on this phone that the office has not counted yet.
+  function waitingPlots(surveyId) {
+    return S.queue.filter(function (i) { return i.type === "woodland-plot" && i.state !== "sent" && i.fields.survey === surveyId; }).length;
   }
 
   function grantsFor(parcelId) {
@@ -1460,7 +1479,83 @@
     return [field("Note", textarea(f.notes, function (v) { f.notes = v; }, "What you saw"))];
   }
 
-  var TYPE_FIELDS = { evidence: evidenceFields, "tree-safety": treeFields, felling: fellingFields, hazard: hazardFields, note: noteFields };
+  // The Woodland Condition Assessment's plot questions, in Sylva's order.
+  // Nothing is pre-filled: an answer nobody gave must not reach the score.
+  function plotFields(d) {
+    var f = d.fields;
+    var list = openSurveys();
+    if (!list.length) return h("p", { class: "warnbox", text: "No woodland assessments are open. Plan them in the estate office, on the Woodland condition page, then open this app with signal." });
+    var s = list.find(function (x) { return x.id === f.survey; });
+    var waiting = s ? waitingPlots(s.id) : 0;
+    function head(text) { return h("h4", { class: "plot__head", text: text }); }
+    function ask(label, key, options, hint, redraw) {
+      return h("div", { class: "field" }, h("span", { class: "field__label", text: label }),
+        segmented(options, f[key], function (v) { f[key] = v; if (redraw) redrawCapture(); }, options.length > 2 ? "seg--wrap" : ""), hint ? h("span", { class: "field__hint", text: hint }) : null);
+    }
+    function pct(label, key, hint) {
+      return field(label, input("number", f[key], function (v) { f[key] = v === "" ? "" : Number(v); }, { inputmode: "numeric", min: "0", max: "100", step: "1", placeholder: "0 to 100" }), hint);
+    }
+    // Tick boxes as chips. "None of these" has to be tapped, so a skipped
+    // question is not mistaken for a wood with nothing in it.
+    function ticks(label, noneKey, items, hint) {
+      var names = items.map(function (i) { return i[1]; });
+      var on = items.filter(function (i) { return f[i[0]]; }).map(function (i) { return i[1]; });
+      if (f[noneKey]) on.push("None of these");
+      return h("div", { class: "field" }, h("span", { class: "field__label", text: label }), chips(names.concat("None of these"), on, function (vals) {
+        var none = vals.indexOf("None of these") >= 0 && !f[noneKey];
+        items.forEach(function (i) { f[i[0]] = !none && vals.indexOf(i[1]) >= 0; });
+        f[noneKey] = none;
+        redrawCapture();
+      }), hint ? h("span", { class: "field__hint", text: hint }) : null);
+    }
+    return [
+      field("Wood being assessed", select(list.map(function (x) { return [x.id, x.name]; }), f.survey, function (v) { f.survey = v; redrawCapture(); }, "Choose"),
+        s ? s.plotsDone + " of " + s.plotsNeeded + " plots in the office" + (waiting ? ", " + waiting + " more on this phone" : "") + "." : null),
+      field("Plot number", input("text", f.plot, function (v) { f.plot = v; }, { placeholder: "e.g. 3", autocomplete: "off" }), "Mark the centre, then stay within 10 metres of it."),
+      ask("Woodland type", "woodType", WCA.WOOD_TYPES, "Conifer means 80% or more conifer."),
+      head("Damage"),
+      ask("Browsing on over 20% of the plants you can see?", "browsing", WCA.YES_NO, "Browse line, stripped bark, bitten shoots."),
+      ask("Squirrel damage?", "squirrelDamage", WCA.YES_NO, "Not scored. For the squirrel assessment."),
+      ask("Signs of deer?", "deerSigns", WCA.YES_NO, "Not scored. For the deer assessment."),
+      head("Invasive plants"),
+      ask("Any in the plot?", "invasivesSeen", WCA.YES_NO, null, true),
+      f.invasivesSeen === "yes" ? [
+        h("div", { class: "field" }, chips(["Rhododendron or cherry laurel"], f.laurelRhododendron ? ["Rhododendron or cherry laurel"] : [], function (v) { f.laurelRhododendron = v.length > 0; })),
+        h("div", { class: "field" }, h("span", { class: "field__label", text: "Others seen" }), chips(WCA.INVASIVES, f.invasives, function () {})),
+        pct("Cover of the others, added together (%)", "otherInvasivePct"),
+      ] : null,
+      head("Trees and shrubs"),
+      h("div", { class: "field" }, h("span", { class: "field__label", text: "Native species" }), chips(WCA.NATIVE_SPECIES, f.nativeSpecies, function () {})),
+      field("Non-native trees", input("text", f.otherSpecies, function (v) { f.otherSpecies = v; }, { placeholder: "e.g. Sycamore, larch", autocomplete: "off" })),
+      pct("Native share of the canopy, over 5 m (%)", "nativeCanopyPct"),
+      ask("Understorey under 5 m?", "understorey", WCA.YES_NO, null, true),
+      f.understorey === "yes" ? pct("Native share of the understorey (%)", "nativeUnderstoreyPct") : null,
+      ticks("Regeneration", "regenNone", [["regenYoung", "Young trees, 4 to 7 cm"], ["regenSaplings", "Saplings"], ["regenSeedlings", "Seedlings or coppice regrowth"]]),
+      head("Tree health"),
+      h("div", { class: "row2" }, pct("Dead trees (%)", "deadTreesPct"), pct("Crown dieback (%)", "diebackPct")),
+      ask("Pests and diseases", "pests", WCA.PESTS, "Ash dieback is high risk."),
+      head("Ground flora"),
+      WCA.inSeason(d.date) ? null : h("p", { class: "warnbox", text: "Ground flora can only be judged from April to October. This plot may have to be done again." }),
+      ask("Strongly ancient woodland plants?", "ancientFlora", WCA.YES_NO, "Several specialist species, seen often."),
+      ask("A recognisable woodland plant community?", "nvcCommunity", WCA.YES_NO),
+      head("Structure and deadwood"),
+      ticks("Storeys present", "storeyNone", [["storeyUpper", "Upper, 35 cm or more"], ["storeyMiddle", "Middle, 7 cm or more"], ["storeyLower", "Lower, under 7 cm"], ["storeyShrub", "Shrubs, under 1.3 m"], ["storeyComplex", "Complex, many heights"]]),
+      ask("Standing or fallen deadwood?", "deadwood", WCA.YES_NO, "Fallen: 20 cm thick and 50 cm long or more."),
+      ask("Large dead branches, stumps or many cavities?", "deadBranches", WCA.YES_NO),
+      field("Notes", textarea(f.notes, function (v) { f.notes = v; })),
+    ];
+  }
+
+  // Redraws the open form without losing the place in it.
+  function redrawCapture() {
+    var body = document.querySelector(".sheet.is-open .sheet__body");
+    var top = body ? body.scrollTop : 0;
+    renderCapture();
+    body = document.querySelector(".sheet.is-open .sheet__body");
+    if (body) body.scrollTop = top;
+  }
+
+  var TYPE_FIELDS = { "woodland-plot": plotFields, evidence: evidenceFields, "tree-safety": treeFields, felling: fellingFields, hazard: hazardFields, note: noteFields };
 
   function renderCapture() {
     var d = S.draft;
@@ -1507,6 +1602,14 @@
       if (!f.species) return "Give the species felled.";
       if (f.volumeM3 === undefined || f.volumeM3 === "") return "Estimate the volume in cubic metres.";
     }
+    if (d.type === "woodland-plot") {
+      if (!f.survey) return "Choose the wood being assessed.";
+      var gaps = WCA.plotMissing(f);
+      if (!f.nativeSpecies.length && !f.otherSpecies) gaps.push("the trees and shrubs");
+      if (!(f.regenNone || f.regenYoung || f.regenSaplings || f.regenSeedlings)) gaps.push("regeneration");
+      if (!(f.storeyNone || f.storeyUpper || f.storeyMiddle || f.storeyLower || f.storeyShrub || f.storeyComplex)) gaps.push("storeys");
+      if (gaps.length) return "Still needed: " + gaps.join("; ") + ".";
+    }
     if (d.type === "hazard" && !f.hazardType) return "Say what the hazard is.";
     if (d.type === "note" && !f.notes && !d.photos.length) return "Write the note or add a photo.";
     return null;
@@ -1521,6 +1624,10 @@
     if (d.type === "tree-safety") what = (f.species || "Tree") + ", " + (f.risk || "").replace("-", " ") + " risk";
     if (d.type === "felling") what = (f.species || "") + ", " + (f.volumeM3 || "?") + " m³";
     if (d.type === "hazard") what = (choices("hazardTypes").find(function (o) { return o[0] === f.hazardType; }) || ["", ""])[1];
+    if (d.type === "woodland-plot") {
+      var sv = openSurveys().find(function (x) { return x.id === f.survey; });
+      return ("Plot " + (f.plot || "") + ", " + (sv ? sv.name : place)).slice(0, 100);
+    }
     if (d.type === "note") what = (f.notes || "Photo").split("\n")[0];
     return [what.trim(), place].filter(Boolean).join(", ").slice(0, 100);
   }
