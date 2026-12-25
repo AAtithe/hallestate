@@ -316,7 +316,7 @@ Invite people from the Team screen: they get an email with a link valid for 72 h
 | `RESEND_API_KEY`, `ESTATE_FROM_EMAIL` | Customer emails, password resets, weekly digest |
 | `CRON_SECRET` | Weekly digest and nightly backup |
 | `ESTATE_DIGEST_TO` | Who gets the Monday compliance email |
-| `BLOB_READ_WRITE_TOKEN` | Nightly backups (connect a Vercel Blob store) |
+| `BLOB_STORE_ID` | Nightly backups and documents. Set by Vercel when a private Blob store is connected; each request gets its own short-lived credentials. An older store with `BLOB_READ_WRITE_TOKEN` works too. |
 | `BACKUP_KEY` | Encrypts backups. 16+ characters. Keep a copy outside Vercel (a password manager), or the backups cannot be opened. |
 | `ESTATE_ADMIN_URL` | Optional. Address used in reset links, default https://witherslackestate.co.uk |
 | `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET` | Xero link. Create a Web app at developer.xero.com with redirect `https://witherslackestate.co.uk/api/estate/?r=xerocallback`. Optional: `XERO_REDIRECT_URI`, `XERO_SCOPES`, `XERO_RENT_ACCOUNT` (default 200), `XERO_TRACKING_CATEGORY` (the category that splits the businesses) |

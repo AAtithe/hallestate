@@ -10,24 +10,21 @@
 // somewhere other than Vercel too (a password manager): without it a backup
 // cannot be opened.
 //
-// Vercel Blob is called over its REST API, so no package is needed.
+// Vercel Blob is called through blob.js, so no package is needed.
 
 const crypto = require("crypto");
 const { store, counts } = require("./store");
+const blob = require("./blob");
 
-const BLOB_API = "https://blob.vercel-storage.com";
 const KEEP_DAYS = 90;
 const ALG = "aes-256-gcm";
 
-function blobToken() {
-  return process.env.BLOB_READ_WRITE_TOKEN || null;
-}
 function backupKey() {
   const k = process.env.BACKUP_KEY;
   return k && k.length >= 16 ? k : null;
 }
 function isBlobConfigured() {
-  return Boolean(blobToken() && backupKey());
+  return Boolean(blob.configured() && backupKey());
 }
 
 async function snapshot() {
@@ -80,26 +77,8 @@ function open(obj, secret = backupKey()) {
 // Vercel Blob
 // ---------------------------------------------------------------------------
 
-function blobHeaders(extra) {
-  return { authorization: `Bearer ${blobToken()}`, "x-api-version": "7", ...extra };
-}
-
-async function blobFetch(url, opts) {
-  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(30000) });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`Vercel Blob HTTP ${res.status}: ${detail.slice(0, 200)}`);
-  }
-  return res;
-}
-
 async function putBlob(pathname, text) {
-  const res = await blobFetch(`${BLOB_API}/${pathname}`, {
-    method: "PUT",
-    headers: blobHeaders({ "x-add-random-suffix": "0", "x-allow-overwrite": "1", "content-type": "application/json" }),
-    body: text,
-  });
-  return res.json();
+  return blob.put(pathname, text, { "x-add-random-suffix": "0", "x-allow-overwrite": "1", "content-type": "application/json" });
 }
 
 async function listBlobs() {
@@ -107,9 +86,7 @@ async function listBlobs() {
   let cursor = null;
   // The API pages at 1000; follow the cursor so retention sees every file.
   for (let page = 0; page < 20; page++) {
-    const qs = `prefix=backups/&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-    const res = await blobFetch(`${BLOB_API}?${qs}`, { method: "GET", headers: blobHeaders() });
-    const body = await res.json();
+    const body = await blob.list("backups/", cursor);
     out.push(...(body.blobs || []));
     if (!body.hasMore || !body.cursor) break;
     cursor = body.cursor;
@@ -119,15 +96,11 @@ async function listBlobs() {
 
 async function deleteBlobs(urls) {
   if (!urls.length) return;
-  await blobFetch(`${BLOB_API}/delete`, {
-    method: "POST",
-    headers: blobHeaders({ "content-type": "application/json" }),
-    body: JSON.stringify({ urls }),
-  });
+  await blob.remove(urls);
 }
 
 function requireBlob() {
-  if (!blobToken()) throw new Error("Vercel Blob is not connected (BLOB_READ_WRITE_TOKEN).");
+  if (!blob.configured()) throw new Error("Vercel Blob is not connected (BLOB_STORE_ID or BLOB_READ_WRITE_TOKEN).");
   if (!backupKey()) throw new Error("BACKUP_KEY is not set, so backups are not uploaded unencrypted.");
 }
 
@@ -171,7 +144,7 @@ async function loadFromBlob(pathname) {
   requireBlob();
   const found = (await listBlobs()).find((b) => b.pathname === pathname);
   if (!found || !pathname.startsWith("backups/")) throw new Error("That backup was not found.");
-  const res = await blobFetch(found.downloadUrl || found.url, { method: "GET", headers: { authorization: `Bearer ${blobToken()}` } });
+  const res = await blob.read(found.downloadUrl || found.url);
   return open(await res.json());
 }
 

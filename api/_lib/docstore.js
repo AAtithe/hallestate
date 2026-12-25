@@ -22,9 +22,9 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const blobApi = require("./blob");
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
-const BLOB_API = "https://blob.vercel-storage.com";
 const ALG = "aes-256-gcm";
 
 // Graph accepts a plain PUT up to 4 MB; bigger files need an upload session.
@@ -263,46 +263,25 @@ function openUrl(key) {
   return unseal(Buffer.from(m[3], "base64"), master(), m[1], m[2]).toString("utf8");
 }
 
-function blobHeaders(extra) {
-  return { authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`, "x-api-version": "7", ...extra };
-}
-async function blobFetch(url, opts) {
-  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(60000) });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`Vercel Blob HTTP ${res.status}: ${detail.slice(0, 200)}`);
-  }
-  return res;
-}
-
 const blob = {
   name: "blob",
-  configured: () => Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+  configured: () => blobApi.configured(),
   // key here is the pathname: docs/{register}/{id}/{random}-{filename}
   async put({ key, buffer }) {
     const salt = crypto.randomBytes(16);
     const sealed = seal(buffer, fileKey(salt));
-    const res = await blobFetch(`${BLOB_API}/${encodePath(key)}`, {
-      method: "PUT",
-      headers: blobHeaders({ "x-add-random-suffix": "1", "x-content-type": "application/octet-stream" }),
-      body: sealed.data,
-    });
-    const out = await res.json();
+    const out = await blobApi.put(String(key).split("/").filter(Boolean).join("/"), sealed.data, { "x-add-random-suffix": "1", "x-content-type": "application/octet-stream" }, 60000);
     if (!out.url) throw new Error("Vercel Blob did not return a URL.");
     return { storage: "blob", key: sealUrl(out.url), size: buffer.length, sha256: sha256(buffer), iv: sealed.iv, tag: sealed.tag, salt: salt.toString("base64") };
   },
   async get({ key, iv, tag, salt }) {
     if (!iv || !tag || !salt) throw new Error("The document's encryption details are missing.");
-    const res = await blobFetch(openUrl(key), { method: "GET" });
+    const res = await blobApi.read(openUrl(key), 60000);
     const data = Buffer.from(await res.arrayBuffer());
     return { buffer: unseal(data, fileKey(Buffer.from(salt, "base64")), iv, tag), contentType: null };
   },
   async remove({ key }) {
-    await blobFetch(`${BLOB_API}/delete`, {
-      method: "POST",
-      headers: blobHeaders({ "content-type": "application/json" }),
-      body: JSON.stringify({ urls: [openUrl(key)] }),
-    });
+    await blobApi.remove([openUrl(key)], 60000);
   },
 };
 
