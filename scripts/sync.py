@@ -222,6 +222,7 @@ def vercel_config():
             {"key": "Content-Security-Policy", "value": f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://tile.openstreetmap.org; worker-src 'self'; manifest-src 'self'; {tail}"},
         ]},
         {"source": "/assets/js/field.js", "headers": [{"key": "Cache-Control", "value": "no-cache"}]},
+        {"source": "/assets/js/wca-rules.js", "headers": [{"key": "Cache-Control", "value": "no-cache"}]},
         {"source": "/assets/css/field.css", "headers": [{"key": "Cache-Control", "value": "no-cache"}]},
     ]
     # Monday 07:00 UTC: the estate compliance digest (needs CRON_SECRET and ESTATE_DIGEST_TO).

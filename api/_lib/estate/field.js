@@ -18,6 +18,7 @@
 //   evidence     the grant evidence register (evidence.js), checked against
 //                the grant's options and commitments like any evidence
 //   tree-safety  this module's treeSafety register (maintenance group)
+//   woodland-plot  the woodland condition plots (woodcondition.js)
 //   felling, hazard, note
 //                this module's fieldRecords register (land group)
 // A photo is stored like any uploaded document (docstore: SharePoint, Blob
@@ -121,6 +122,7 @@ const TYPES = {
   felling: { label: "Felling", reg: "fieldRecords", groups: ["land"] },
   hazard: { label: "Hazard", reg: "fieldRecords", groups: ["land", "maintenance"] },
   note: { label: "Note", reg: "fieldRecords", groups: ["land", "maintenance"] },
+  "woodland-plot": { label: "Woodland plot", reg: "woodlandPlots", groups: ["grants"] },
 };
 
 function canType(user, type) {
@@ -355,7 +357,7 @@ async function fieldData({ user, ctx }) {
   const can = {};
   for (const t of Object.keys(TYPES)) can[t] = canType(user, t);
   const map = require("./map");
-  const [parcels, grants] = await Promise.all([fieldParcels(ctx), can.evidence ? fieldGrants(ctx) : []]);
+  const [parcels, grants, woodlandSurveys] = await Promise.all([fieldParcels(ctx), can.evidence ? fieldGrants(ctx) : [], can["woodland-plot"] ? require("./woodcondition").fieldSurveys(ctx) : []]);
   return {
     generatedAt: new Date().toISOString(),
     today: ctx.today,
@@ -364,6 +366,7 @@ async function fieldData({ user, ctx }) {
     centre: map.CENTRE,
     parcels,
     grants,
+    woodlandSurveys,
     photosStored: Boolean(docstore.configured()),
     choices: { risks: RISKS, treeActions: TREE_ACTIONS, targets: TARGETS, fellingTypes: FELLING_TYPES, hazardTypes: HAZARD_TYPES, actWithinDays: ACT_WITHIN_DAYS },
   };
@@ -535,6 +538,13 @@ async function check(body, user, ctx) {
     if (!input.risk) core.fail("Give the risk rating.");
     if (!input.action) core.fail("Say what is to be done, or No action.");
     if (input.actionBy && input.actionBy < date) core.fail("The action date is before the inspection.");
+  } else if (type === "woodland-plot") {
+    const allowed = reg.fields.filter((x) => !(x.key in where) && !["photos", "fieldKey", "remarks"].includes(x.key)).map((x) => x.key);
+    input = { ...where, remarks: str(f.notes, 4000) };
+    for (const k of allowed) if (f[k] !== undefined) input[k] = f[k];
+    if (!input.survey) core.fail("Choose the wood being assessed.");
+    const missing = require("../../../assets/js/wca-rules").plotMissing(input);
+    if (missing.length) core.fail(`Still needed: ${missing.join("; ")}.`);
   } else {
     input = { ...where, kind: type, remarks: str(f.notes, 4000), status: type === "note" ? null : "open" };
     if (type === "felling") {
@@ -759,6 +769,9 @@ module.exports = {
   obligations,
   summary,
   digest,
+  // Shared with the woodland condition plots.
+  WHERE_FIELDS,
+  validateWhere,
   // For tests.
   TYPES,
   canType,
