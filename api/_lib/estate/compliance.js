@@ -15,7 +15,7 @@
 const core = require("./core");
 const S = require("../../../assets/js/stays");
 
-const DIGEST_LINK = "https://witherslackestate.co.uk/admin/#/calendar";
+const digestLink = () => `${String(process.env.ESTATE_ADMIN_URL || "https://witherslackestate.co.uk").replace(/\/+$/, "")}/admin/#/calendar`;
 
 // months: how long a certificate lasts. null means it does not expire on a timetable.
 const RULES = {
@@ -498,7 +498,7 @@ async function digest(ctx, opts = {}) {
       console.error("Digest extra failed", err);
     }
   }
-  lines.push("", `The full calendar: ${DIGEST_LINK}`);
+  lines.push("", `The full calendar: ${digestLink()}`);
   return { lines, overdue: overdue.length, due: due.length, gaps: g.total };
 }
 
