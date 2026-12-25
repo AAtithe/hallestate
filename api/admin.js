@@ -407,7 +407,7 @@ const routes = {
   "GET backups": async (req, res, user) => {
     requireOwner(user);
     if (!backup.isBlobConfigured()) {
-      return { configured: false, keepDays: backup.KEEP_DAYS, backups: [], missing: [!process.env.BLOB_READ_WRITE_TOKEN && "BLOB_READ_WRITE_TOKEN", !(process.env.BACKUP_KEY && process.env.BACKUP_KEY.length >= 16) && "BACKUP_KEY", !process.env.CRON_SECRET && "CRON_SECRET"].filter(Boolean) };
+      return { configured: false, keepDays: backup.KEEP_DAYS, backups: [], missing: [!require("./_lib/blob").configured() && "BLOB_READ_WRITE_TOKEN", !(process.env.BACKUP_KEY && process.env.BACKUP_KEY.length >= 16) && "BACKUP_KEY", !process.env.CRON_SECRET && "CRON_SECRET"].filter(Boolean) };
     }
     try {
       return { configured: true, keepDays: backup.KEEP_DAYS, backups: await backup.listBackups() };

@@ -12,7 +12,7 @@
 //     problems: ["text"] }
 //
 // Nothing is written to the live database apart from that one result. Without
-// BLOB_READ_WRITE_TOKEN and BACKUP_KEY it reports "not set up" and stores
+// a Blob store and BACKUP_KEY it reports "not set up" and stores
 // nothing.
 
 const DOC_KEY = "health:backupcheck";
@@ -40,7 +40,7 @@ function isConfigured(given) {
 
 function missing() {
   return [
-    !process.env.BLOB_READ_WRITE_TOKEN && "BLOB_READ_WRITE_TOKEN",
+    !require("./blob").configured() && "BLOB_READ_WRITE_TOKEN",
     !(process.env.BACKUP_KEY && process.env.BACKUP_KEY.length >= 16) && "BACKUP_KEY",
   ].filter(Boolean);
 }
