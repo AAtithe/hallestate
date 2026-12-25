@@ -152,7 +152,7 @@ async function save(reg, before, after, ctx) {
 // Rent periods of tenancy t whose date falls in month "YYYY-MM", with the
 // amount for each. Follows properties.rentDetail exactly: periods counted
 // from the start date (or 1 January), a year's rent split so the periods add
-// up to it at the rent in force on each date, nothing on or after the end date.
+// up to it at the rent in force on each date, nothing once rent stops.
 function periodsInMonth(t, month) {
   if (!Number(t.rent) || !/^\d{4}-\d{2}$/.test(month)) return [];
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
@@ -161,13 +161,14 @@ function periodsInMonth(t, month) {
   const to = core.addMonthsExact(from, 1);
   const anchor = t.startDate || `${month.slice(0, 4)}-01-01`;
   const diff = (Number(month.slice(0, 4)) - Number(anchor.slice(0, 4))) * 12 + (Number(month.slice(5, 7)) - Number(anchor.slice(5, 7)));
+  const stops = P.rentEnds(t);
   const out = [];
   for (let n = Math.max(0, Math.floor(diff / months) - 1); ; n++) {
     const year = Math.floor(n / perYear);
     const k = n % perYear;
     const d = core.addMonthsExact(core.addMonthsExact(anchor, 12 * year), k * months);
     if (d >= to) break;
-    if (t.endDate && d >= t.endDate) break;
+    if (stops && d >= stops) break;
     const rent = P.rentOn(t, d);
     if (d >= from) out.push({ date: d, amount: Math.floor((rent * (k + 1)) / perYear) - Math.floor((rent * k) / perYear) });
   }
@@ -254,6 +255,7 @@ async function planRun(ctx, month) {
         if (row.chargeDate > period.date) row.warnings.push(`Rent is due ${period.date}; the earliest GoCardless can collect is ${row.chargeDate}.`);
       }
       if (!t.rentTrackedFrom) row.warnings.push("Receipts are not tracked on this tenancy (no \"Receipts recorded from\" date), so arrears will not show.");
+      if (t.status === "holding-over") row.warnings.push("Holding over. Taking rent can affect the right to end the tenancy. Check before collecting if you want the property back.");
       if (row.vat) row.warnings.push(`Includes VAT of ${gbp(row.vat)}. The rent receipt records ${gbp(row.rentAmount)}.`);
       rows.push(row);
     }
@@ -673,6 +675,7 @@ const REASONS = {
   "no-mandate": "No Direct Debit",
   partial: "Part paid",
   "not-collected": "Mandate active, not collected",
+  "former-tenant": "Former tenant",
 };
 
 // Tenancies behind by more than `tolerance` pence, less those with a
@@ -683,9 +686,10 @@ async function arrearsExceptions(ctx, tolerance = 500) {
   let inFlightExcluded = 0;
   let untracked = 0;
   for (const t of d.tens) {
-    if (!P.isLive(t, ctx.today) || t.tenancyType === "family-use" || !(Number(t.rent) > 0)) continue;
+    if (t.archived || t.tenancyType === "family-use" || !(Number(t.rent) > 0)) continue;
+    const live = P.isLive(t, ctx.today);
     if (!t.rentTrackedFrom) {
-      untracked++;
+      if (live) untracked++;
       continue;
     }
     const pos = P.rentPosition(t, d.receipts, ctx.today);
@@ -702,7 +706,8 @@ async function arrearsExceptions(ctx, tolerance = 500) {
     const active = mands.find((m) => m.status === "active");
     const latest = pays[0];
     let reason;
-    if (latest && PAYMENT_BAD.includes(latest.status) && latest.status !== "cancelled") reason = "failed-payment";
+    if (!live) reason = "former-tenant";
+    else if (latest && PAYMENT_BAD.includes(latest.status) && latest.status !== "cancelled") reason = "failed-payment";
     else if (!mands.length) reason = "no-mandate";
     else if (!active && MANDATE_DEAD.includes(mands[0].status)) reason = "mandate-cancelled";
     else if (!active) reason = "mandate-pending";

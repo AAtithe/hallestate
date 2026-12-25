@@ -147,6 +147,31 @@ function rentPosition(t, receipts, today) {
   return rentDetail(t, receipts, today).position;
 }
 
+// The date rent stops: nothing falls due on or after it. "Rent stopped on" if
+// entered; otherwise the end date, unless the tenant is holding over, when rent
+// runs on until they go. Null means it is still running.
+function rentEnds(t) {
+  if (t.rentStops) return t.rentStops;
+  return t.status === "holding-over" ? null : t.endDate || null;
+}
+
+// When a tenancy is marked ended, record when the rent stopped if the end date
+// can't say: the tenant was holding over past it, left before it, or there is
+// none. Without this, ending a holding over would wipe the rent charged since
+// the end date. A tenancy put back to running has its rent running again.
+function keepRentStop(prev, next, today) {
+  const was = prev.status === "ended";
+  const is = next.status === "ended";
+  if (was === is || (prev.rentStops || null) !== (next.rentStops || null)) return;
+  if (was) {
+    next.rentStops = null;
+    return;
+  }
+  if (next.rentStops || (prev.endDate || null) !== (next.endDate || null)) return;
+  const heldOver = prev.status === "holding-over" && (!next.endDate || next.endDate < today);
+  if (heldOver || (next.rentTrackedFrom && (!next.endDate || next.endDate > today))) next.rentStops = today;
+}
+
 // "2026-04-01, 9600.00": the rent was £9,600 a year for periods before 1 April 2026.
 const PAST_RENT = /^(\d{4}-\d{2}-\d{2})\s*[,:\s]\s*£?\s*(\d[\d,]*(?:\.\d{1,2})?)$/;
 
@@ -196,14 +221,15 @@ function rentDetail(t, receipts, today) {
   const trackedFrom = t.rentTrackedFrom || null;
   if (!trackedFrom) return none({ ...empty, tracked: false });
   const anchor = t.startDate || `${(trackedFrom < today ? trackedFrom : today).slice(0, 4)}-01-01`;
-  if (anchor > today) return none({ ...empty, nextRentDue: t.endDate && anchor >= t.endDate ? null : anchor });
+  const stops = rentEnds(t);
+  const ended = (d) => stops && d >= stops;
+  if (anchor > today) return none({ ...empty, nextRentDue: ended(anchor) ? null : anchor });
 
   // Latest anniversary of the anchor on or before today.
   let years = Number(today.slice(0, 4)) - Number(anchor.slice(0, 4));
   while (core.addMonthsExact(anchor, 12 * years) > today) years--;
   const yearStart = core.addMonthsExact(anchor, 12 * years);
 
-  const ended = (d) => t.endDate && d >= t.endDate;
   const periodRent = (rent, k) => Math.floor((rent * (k + 1)) / perYear) - Math.floor((rent * k) / perYear);
 
   const allDues = [];
@@ -287,12 +313,16 @@ async function deriveTenancy(t, ctx) {
 
   if (live && t.tenancyType !== "family-use" && !t.rent) warnings.push("No rent recorded for a current tenancy. Add the yearly rent, or mark it family use if no rent is paid.");
   if (live && t.reviewDate && t.reviewDate < today) warnings.push(`The rent review date (${t.reviewDate}) has passed. Review the rent or set the next review date.`);
-  if (t.status === "current" && t.endDate && t.endDate < today) warnings.push(`The end date (${t.endDate}) has passed but the tenancy is marked current. Mark it ended or holding over.`);
+  if (t.status === "current" && t.endDate && t.endDate < today) warnings.push(`The end date (${t.endDate}) has passed but the tenancy is marked current, so no rent is charged after it. Mark it ended, or holding over if the tenant is still there.`);
+  if (t.status === "in-dispute" && t.endDate && t.endDate < today && !t.rentStops) warnings.push(`The end date (${t.endDate}) has passed, so no rent is charged after it. If the tenant is still there and owes rent, mark it holding over and keep the dispute note.`);
+  if (t.status === "holding-over" && t.endDate && t.endDate < today && !t.rentStops) warnings.push(`Holding over since ${t.endDate}. Rent is still being charged. Asking for or taking rent can affect the right to end the tenancy, so take advice if you want the property back.`);
+  if (live && t.rentStops && t.rentStops <= today) warnings.push(`Rent stopped on ${t.rentStops} but the tenancy is not marked ended.`);
   if (live && t.marketRent && t.rent && !t.staffHousing && t.rent < t.marketRent / 2) {
     warnings.push(`Rent is under half the market rent (${gbp(t.rent)} against ${gbp(t.marketRent)} a year) and this is not staff housing. Check whether a review is due.`);
   }
-  if (t.status === "ended" && !t.endDate && t.rentTrackedFrom && t.rent) warnings.push("Marked ended with no end date, so rent is still being charged. Enter the date it ended.");
-  if (live && pos.arrears) warnings.push(`Arrears of ${gbp(pos.arrears)}${pos.arrearsSince ? ` since ${pos.arrearsSince}` : ""}.`);
+  if (!live && rentStillRunning(t, today)) warnings.push(t.endDate ? `Marked ended, but the end date (${t.endDate}) is still to come, so rent is still being charged. Enter the date rent stopped.` : "Marked ended with no end date, so rent is still being charged. Enter the date rent stopped.");
+  if (!live && pos.credit) warnings.push(`Former tenant in credit by ${gbp(pos.credit)}. Check whether a refund is due.`);
+  if (pos.arrears) warnings.push(`${live ? "Arrears" : "Former tenant, arrears"} of ${gbp(pos.arrears)}${pos.arrearsSince ? ` since ${pos.arrearsSince}` : ""}.`);
 
   if (live && t.rent && t.rentTrackedFrom && t.lastIncrease && t.lastIncrease > t.rentTrackedFrom && t.lastIncrease <= today && !pastRents(t).some((r) => r.until >= t.lastIncrease)) {
     warnings.push(`The rent last went up on ${t.lastIncrease}, after receipts began to be recorded, but the rent before that is not entered. Earlier periods are charged at today's rent, so arrears may be wrong. Add it under Earlier rents.`);
@@ -324,7 +354,7 @@ async function deriveTenancy(t, ctx) {
 
   const flags = [];
   if (t.status === "in-dispute") flags.push("In dispute");
-  if (live && pos.arrears) flags.push(`Arrears ${gbp(pos.arrears)}`);
+  if (pos.arrears) flags.push(`Arrears ${gbp(pos.arrears)}`);
   if (t.toConfirm) flags.push("To confirm");
 
   return { ...pos, live, _warnings: warnings, _flag: flags.join(", ") || undefined };
@@ -358,6 +388,7 @@ function termEnd(t) {
 // Rules on the tenancy record that core.create and core.update apply. Lease
 // dates are checked against each other so the lease schedule can trust them.
 function validateTenancy(t) {
+  if (t.rentStops && t.startDate && t.rentStops < t.startDate) core.fail("The date rent stopped is before the start date.");
   if (Array.isArray(t.pastRents) && t.pastRents.length) {
     t.pastRents.forEach((line, i) => {
       const m = PAST_RENT.exec(String(line));
@@ -516,6 +547,7 @@ const tenancies = {
     { key: "depositScheme", label: "Deposit scheme", type: "text", group: "Rent", help: "Scheme and reference. Must be protected within 30 days." },
     { key: "startDate", label: "Start", type: "date", group: "Dates" },
     { key: "endDate", label: "End", type: "date", group: "Dates" },
+    { key: "rentStops", label: "Rent stopped on", type: "date", group: "Dates", help: "The first day no rent is owed for. Only needed when it isn't the end date: the tenant held over and has now gone, or left early. Filled in with today's date when such a tenancy is marked ended; change it to the day they left." },
     { key: "reviewDate", label: "Next rent review", type: "date", group: "Dates" },
     { key: "breakDate", label: "Break date", type: "date", group: "Dates" },
     { key: "noticeGiven", label: "Notice given", type: "date", group: "Dates" },
@@ -553,7 +585,11 @@ const tenancies = {
   ],
   derive: deriveTenancy,
   validate: validateTenancy,
-  beforeUpdate: (prev, next, ctx) => keepPastRent(prev, next, (ctx && ctx.today) || S.today()),
+  beforeUpdate: (prev, next, ctx) => {
+    const today = (ctx && ctx.today) || S.today();
+    keepPastRent(prev, next, today);
+    keepRentStop(prev, next, today);
+  },
 };
 
 const rentReceipts = {
@@ -577,6 +613,22 @@ const rentReceipts = {
 // --------------------------------------------------------------------------
 // Rent roll
 // --------------------------------------------------------------------------
+
+// A tenancy marked ended whose rent has no past stopping date, so the figure
+// may be too high.
+function rentStillRunning(t, today) {
+  const stops = rentEnds(t);
+  return Boolean(t.rentTrackedFrom && Number(t.rent) && (!stops || stops > today));
+}
+
+// Tenancies that have ended with money still owed either way. They earn no
+// rent, so they are kept off the rent roll itself, but the debt is still due.
+function formerBalances(tens, receipts, today) {
+  return tens
+    .filter((t) => !t.archived && !isLive(t, today))
+    .map((t) => ({ tenancy: t, pos: rentPosition(t, receipts, today) }))
+    .filter(({ pos }) => pos.arrears || pos.credit);
+}
 
 async function rentRoll(ctx, filters = {}) {
   const [props, tens, receipts] = await Promise.all([ctx.load("properties"), ctx.load("tenancies"), ctx.load("rentReceipts")]);
@@ -642,7 +694,23 @@ async function rentRoll(ctx, filters = {}) {
     g.arrears += r.arrears;
   }
   const byType = [...types.values()].sort((a, b) => b.rent - a.rent);
-  return { today: ctx.today, vatRate: VAT_RATE, rows, totals, byType };
+
+  const former = formerBalances(tens, receipts, ctx.today)
+    .map(({ tenancy: t, pos }) => {
+      const p = propsById.get(t.property) || {};
+      return {
+        id: t.id, tenant: t.tenant, property: t.property, propertyName: p.name || `${t.property} (missing)`, kind: p.kind || null,
+        tenancyType: t.tenancyType || null, typeLabel: typeLabel(t.tenancyType), rentStopped: rentEnds(t),
+        arrears: pos.arrears, credit: pos.credit, arrearsSince: pos.arrearsSince, check: rentStillRunning(t, ctx.today),
+      };
+    })
+    .filter((r) => (!filters.kind || r.kind === filters.kind) && (!filters.type || r.tenancyType === filters.type))
+    .sort((a, b) => b.arrears - a.arrears || b.credit - a.credit);
+  totals.formerArrears = sum(former, "arrears");
+  totals.formerCredit = sum(former, "credit");
+  totals.allArrears = totals.arrears + totals.formerArrears;
+  totals.allCredit = totals.credit + totals.formerCredit;
+  return { today: ctx.today, vatRate: VAT_RATE, rows, totals, byType, former };
 }
 
 function rollCsv(roll) {
@@ -654,6 +722,13 @@ function rollCsv(roll) {
     pounds(r.vat), pounds(r.gross), pounds(r.broughtForward), pounds(r.credit),
   ]);
   rows.push(["", "Total", "", "", "", "", pounds(roll.totals.rent), "", pounds(roll.totals.due), pounds(roll.totals.received), pounds(roll.totals.arrears), "", "", "", "", "", "", pounds(roll.totals.vat), pounds(roll.totals.gross), pounds(roll.totals.broughtForward), pounds(roll.totals.credit)]);
+  // Former tenants come after the total: they owe, but are not on the rent roll.
+  const extra = (label, arrears, credit, r = {}) => [r.id || "", r.propertyName || label, r.kind || "", r.tenant || "", r.typeLabel || "", r.id ? "former tenant" : "", "", "", "", "", pounds(arrears), r.arrearsSince || "", "", "", r.rentStopped || "", "", "", "", "", "", pounds(credit)];
+  if (roll.former.length) {
+    for (const r of roll.former) rows.push(extra("", r.arrears, r.credit, r));
+    rows.push(extra("Former tenants total", roll.totals.formerArrears, roll.totals.formerCredit));
+    rows.push(extra("All arrears and credit", roll.totals.allArrears, roll.totals.allCredit));
+  }
   return [header, ...rows].map((row) => row.map(core.csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
@@ -760,6 +835,10 @@ async function obligations(ctx) {
       add(pos.arrearsSince, `Rent arrears ${gbp(pos.arrears)}`, "Unpaid for more than 30 days.");
     }
   }
+  for (const { tenancy: t, pos } of formerBalances(tens, receipts, ctx.today)) {
+    if (!pos.arrears || core.daysBetween(pos.arrearsSince, ctx.today) <= 30) continue;
+    out.push({ date: pos.arrearsSince, title: `Former tenant owes ${gbp(pos.arrears)}: ${t.tenant}, ${names.get(t.property) || t.property}`, kind: "lettings", ref: { reg: "tenancies", id: t.id }, note: "Unpaid for more than 30 days. The tenancy has ended." });
+  }
   return out;
 }
 
@@ -783,6 +862,8 @@ async function summary(ctx) {
     arrears += a;
     if (a) inArrears++;
   }
+  const former = formerBalances(tens, receipts, ctx.today).filter(({ pos }) => pos.arrears);
+  const formerArrears = former.reduce((s, { pos }) => s + pos.arrears, 0);
   const horizon = core.addMonthsExact(ctx.today, 3);
   return {
     properties: liveProps.length,
@@ -790,8 +871,9 @@ async function summary(ctx) {
     dwellings,
     tenancies: live.length,
     rentRoll: live.reduce((s, t) => s + (Number(t.rent) || 0), 0),
-    arrears,
-    inArrears,
+    arrears: arrears + formerArrears,
+    inArrears: inArrears + former.length,
+    formerArrears,
     reviewsDue: live.filter((t) => t.reviewDate && t.reviewDate <= horizon).length,
     inDispute: live.filter((t) => t.status === "in-dispute").length,
     toConfirm: liveProps.filter((p) => p.toConfirm).length + tens.filter((t) => !t.archived && t.toConfirm).length,
@@ -843,11 +925,13 @@ module.exports = {
   rentPosition,
   rentDetail,
   rentOn,
+  rentEnds,
+  rentRoll,
+  formerBalances,
   isLive,
   documentCheck,
   notice,
   VAT_RATE,
-  rentRoll,
   TENANCY_TYPES,
   REVIEW_BASES,
   REPAIRING,

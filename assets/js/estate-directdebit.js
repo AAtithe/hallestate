@@ -12,7 +12,7 @@
   var MANDATE_PILL = { pending: "requested", active: "confirmed", cancelled: "cancelled", failed: "declined", expired: "cancelled" };
   var PAY_LABEL = { pending_submission: "Pending", submitted: "Submitted", confirmed: "Collected", paid_out: "Paid out", failed: "Failed", cancelled: "Cancelled", charged_back: "Charged back" };
   var PAY_PILL = { pending_submission: "requested", submitted: "requested", confirmed: "confirmed", paid_out: "confirmed", failed: "declined", cancelled: "cancelled", charged_back: "declined" };
-  var REASON_PILL = { "failed-payment": "declined", "mandate-cancelled": "declined", "mandate-pending": "requested", "no-mandate": "owed", partial: "owed", "not-collected": "owed" };
+  var REASON_PILL = { "failed-payment": "declined", "mandate-cancelled": "declined", "mandate-pending": "requested", "no-mandate": "owed", partial: "owed", "not-collected": "owed", "former-tenant": "owed" };
 
   function pill(map, labels, v) {
     return h("span", { class: "pill " + (map[v] || ""), text: labels[v] || v || "-" });

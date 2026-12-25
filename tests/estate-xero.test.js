@@ -378,3 +378,23 @@ test("calendar: old unmatched receipts and an ageing Xero sign-in", async () => 
   assert.ok(revoked, "refresh token revoked at Xero");
   assert.equal(await X.getConnection(), null);
 });
+
+test("matching: holding over tenants match; former tenants only by name and only if they owe", async () => {
+  const { InputError, ...core } = require("../api/_lib/estate/core");
+  const E = require("../api/_lib/estate");
+  const mk = (tenant, x) => core.create(E.REGISTERS.tenancies, { property: "PR-1", tenant, rent: 1200000, rentFrequency: "monthly", startDate: "2025-01-01", rentTrackedFrom: "2025-01-01", ...x }, { by: "t" });
+  const now = mk("Ann Newcome", { status: "holding-over", endDate: "2026-01-01" });
+  const old = mk("Bob Oldham", { status: "ended", endDate: "2025-06-01" });
+  const square = mk("Cy Settled", { status: "ended", endDate: "2025-02-01" });
+  const property = { id: "PR-1", name: "Rose Cottage" };
+  const data = { tenancies: [now, old, square], properties: [property], rentReceipts: [{ tenancy: square.id, date: "2025-01-02", amount: 100000 }], grants: [], grantPayments: [] };
+  const ctx = { today: "2026-12-23", registers: E.REGISTERS, load: async (n) => data[n] || [], forget() {} };
+  const c = await xero.helpers.candidates(ctx);
+  assert.deepEqual(c.tenancies.map((t) => t.tenant), ["Ann Newcome", "Bob Oldham"]);
+  const s = (contact, reference) => xero.helpers.suggestion({ amount: 100000, contact, reference }, c);
+  assert.equal(s("A Newcome", "Rose Cottage").matchId, now.id);
+  assert.equal(s("Bob Oldham", "").matchId, old.id);
+  assert.match(s("Bob Oldham", "").matchNote, /former tenant/);
+  // No name: the property's present tenant, with no doubt cast by the old one.
+  assert.deepEqual([s("Bank", "Rose Cottage").matchId, s("Bank", "Rose Cottage").confidence], [now.id, 70]);
+});

@@ -359,9 +359,11 @@ async function arrearsNumber(ctx, names) {
   if (!hasModule(ctx, "tenancies") || !hasModule(ctx, "rentReceipts")) return { value: 0, count: 0, items: [] };
   const props = require("./properties");
   const roll = await props.rentRoll(ctx);
-  const rows = roll.rows.filter((r) => r.arrears > 0).sort((a, b) => b.arrears - a.arrears);
+  // Former tenants still owe what they owe, so they count too.
+  const former = roll.former.map((r) => ({ ...r, tenant: `${r.tenant} (former tenant)` }));
+  const rows = [...roll.rows, ...former].filter((r) => r.arrears > 0).sort((a, b) => b.arrears - a.arrears);
   return {
-    value: roll.totals.arrears,
+    value: roll.totals.allArrears,
     count: rows.length,
     items: rows.map((r) => ({ reg: "tenancies", id: r.id, title: `${r.tenant}, ${r.propertyName || names.get(r.property) || ""}`, detail: `${gbp(r.arrears)}${r.arrearsSince ? ` since ${r.arrearsSince}` : ""}`, amount: r.arrears })),
   };
