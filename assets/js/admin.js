@@ -202,7 +202,7 @@
     }
     return fetch((base || "/api/admin/") + "?" + qs, opts).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
-        if (r.status === 401 && ["login", "mfa", "resetpassword", "resetrequest", "inviteinfo", "inviteaccept"].indexOf(route) === -1) {
+        if (r.status === 401 && ["login", "firstowner", "mfa", "resetpassword", "resetrequest", "inviteinfo", "inviteaccept"].indexOf(route) === -1) {
           me = null;
           render();
         }
@@ -387,7 +387,44 @@
       h("p", { class: "muted small", text: "The README, under \"Estate backend\", lists each step." })));
   }
 
+  // First run: nobody owns the backend yet. The first account made here is
+  // the owner, with every permission, signed in straight away.
+  function showFirstRun() {
+    if (!ready.setupCode) {
+      return show(loginBox(h("h1", { text: "Set up the estate office" }),
+        h("p", { text: "Nobody owns this estate office yet. Set-up is locked until a set-up code is added in Vercel." }),
+        h("ol", null,
+          h("li", { text: "In Vercel, open the project, then Settings, Environment Variables." }),
+          h("li", { text: "Add ESTATE_SETUP_CODE: a phrase of 12 characters or more, for Production." }),
+          h("li", { text: "Redeploy, then come back to this page." })),
+        h("p", { class: "muted small", text: "The code stops anyone else who finds this page from claiming the estate office first." })));
+    }
+    var err = errorLine();
+    var form = h("form", null,
+      field("Set-up code", h("input", { type: "password", name: "code", autocomplete: "off", required: true })),
+      field("Your name", h("input", { type: "text", name: "name", autocomplete: "name", required: true })),
+      field("Email", h("input", { type: "email", name: "email", autocomplete: "username", required: true })),
+      field("Password", h("input", { type: "password", name: "password", autocomplete: "new-password", minlength: "10", required: true })),
+      field("Password again", h("input", { type: "password", name: "again", autocomplete: "new-password", minlength: "10", required: true })),
+      h("button", { type: "submit", text: "Create owner account" }), err);
+    submitter(form, err, function () {
+      var f = form.elements;
+      if (f.password.value !== f.again.value) return Promise.reject(new Error("The two passwords are not the same."));
+      return api("POST", "firstowner", null, { code: f.code.value, name: f.name.value, email: f.email.value, password: f.password.value }).then(function (b) {
+        ready.firstRun = false;
+        me = b.user;
+        toast("Welcome. You are the owner: everything is open to you. Next, two-step sign-in.");
+        render();
+      });
+    });
+    show(loginBox(h("h1", { text: "Set up the estate office" }),
+      h("p", { class: "muted", text: "This first account is the owner: it sees and changes everything, and adds everyone else from Team. It can only be made once." }),
+      form));
+    form.elements.code.focus();
+  }
+
   function showLogin() {
+    if (ready.firstRun && ready.signIn) return showFirstRun();
     var err = errorLine();
     var form = h("form", null,
       field("Email", h("input", { type: "email", name: "email", autocomplete: "username", required: true })),

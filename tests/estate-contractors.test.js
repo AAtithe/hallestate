@@ -205,9 +205,11 @@ test("steps: accept, book, on site and done move the repair on", async () => {
   assert.equal((await update(fx.token, { action: "accept", note: "Can do Tuesday" })).body.sheet.status, "accepted");
   const past = await update(fx.token, { action: "book", date: "2020-01-01" });
   assert.equal(past.status, 400);
-  const booked = await update(fx.token, { action: "book", date: "2026-12-29" });
+  // A booking must not be in the past, so book five days from today.
+  const soon = new Date(Date.now() + 5 * 86400000).toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+  const booked = await update(fx.token, { action: "book", date: soon });
   assert.equal(booked.status, 200);
-  assert.equal(booked.body.sheet.bookedFor, "2026-12-29");
+  assert.equal(booked.body.sheet.bookedFor, soon);
 
   const onsite = await update(fx.token, { action: "onsite" });
   assert.equal(onsite.body.sheet.status, "on-site");
@@ -252,13 +254,16 @@ test("maintenance job: booking books the job; done completes it and moves the pl
   const plan = await add("maintenancePlans", { property: fx.prop.id, title: "Gas safety check", task: "gas-safety-annual", everyMonths: 12, lastDone: "2025-12-20", active: "yes", linkedCertType: "gas" });
   const job = await add("workOrders", { plan: plan.id, property: fx.prop.id, title: "Gas safety check", due: "2026-12-20", status: "planned" });
   const form = await api("jobsheetsfor", { query: { reg: "workOrders", id: job.id } });
-  assert.equal(form.body.defaults.targetDate, "2026-12-23", "a due date already past becomes today");
+  // "Today" in London, as the estate counts it, not a fixed date: the test must pass on any day.
+  const londonToday = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+  assert.equal(form.body.defaults.targetDate, londonToday, "a due date already past becomes today");
   const s = await send({ reg: "workOrders", id: job.id, contractor: fx.good.id });
   const t = tokenOf(s.link);
-  await update(t, { action: "book", date: "2026-12-30" });
+  const later = new Date(Date.now() + 6 * 86400000).toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+  await update(t, { action: "book", date: later });
   let j = await get("workOrders", job.id);
   assert.equal(j.status, "booked");
-  assert.equal(j.bookedFor, "2026-12-30");
+  assert.equal(j.bookedFor, later);
   const done = await update(t, { action: "done", note: "All appliances safe.", cost: 9000 });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   j = await get("workOrders", job.id);

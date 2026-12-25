@@ -269,6 +269,10 @@ Settings for these (all optional until used):
 - Job sheet links: `ESTATE_ADMIN_URL`.
 - Aerial map: `MAP_AERIAL_URL` (https, with `{z}`, `{x}`, `{y}`), `MAP_AERIAL_ATTRIBUTION`, `MAP_AERIAL_MAX_ZOOM`; add the tile host to `img-src` in `scripts/sync.py`.
 
+### First sign-in
+
+With no owner set in Vercel, `/admin/` opens on "Set up the estate office". Add `ESTATE_SETUP_CODE` in Vercel (a phrase of 12 characters or more), redeploy, then enter that code with your name, email and password. That account becomes the owner with every permission, is signed in at once and taken through two-step set-up; add everyone else from Team. Set-up closes for good once any owner exists (it is also closed while `ESTATE_OWNER_EMAIL` and `ESTATE_OWNER_PASSWORD_HASH` are set). Delete `ESTATE_SETUP_CODE` afterwards.
+
 ### Work programme and moving dates
 
 `#/programme` holds what each agreement needs done, by agreement year and season, and works the dates out from the agreement's start each time. No due date is stored.
