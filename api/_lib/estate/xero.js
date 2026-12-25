@@ -123,7 +123,15 @@ function registers() {
 async function candidates(ctx) {
   const out = { tenancies: [], grants: [], expected: [], properties: new Map() };
   if (ctx.registers.tenancies) {
-    out.tenancies = (await ctx.load("tenancies")).filter((t) => !t.archived && (t.status || "current") === "current" && t.rent > 0);
+    const P = require("./properties");
+    const all = await ctx.load("tenancies");
+    out.tenancies = all.filter((t) => !t.archived && t.status !== "ended" && t.rent > 0);
+    // Former tenants who still owe rent may yet pay it.
+    const receipts = ctx.registers.rentReceipts ? await ctx.load("rentReceipts") : [];
+    const listed = new Set(out.tenancies.map((t) => t.id));
+    for (const { tenancy, pos } of P.formerBalances(all, receipts, ctx.today)) {
+      if (pos.arrears && !listed.has(tenancy.id)) out.tenancies.push({ ...tenancy, former: true });
+    }
   }
   if (ctx.registers.properties) {
     for (const p of await ctx.load("properties")) out.properties.set(p.id, p);
@@ -154,6 +162,9 @@ function scoreTenancy(line, t, data) {
   if (sn && has(text, sn)) {
     score += 30;
     why.push("tenant name");
+  } else if (t.former) {
+    // Without the name, a payment for this property is the new tenant's.
+    return { reg: "tenancies", id: t.id, score: 0, why: [] };
   }
   const prop = data.properties.get(t.property);
   const pname = prop ? norm(prop.name) : "";
@@ -161,6 +172,7 @@ function scoreTenancy(line, t, data) {
     score += 20;
     why.push("property name");
   }
+  if (t.former) why.push("former tenant");
   return { reg: "tenancies", id: t.id, score, why };
 }
 

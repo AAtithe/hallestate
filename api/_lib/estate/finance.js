@@ -211,7 +211,8 @@ function rentAccrued(t, from, to, yearDays) {
   if (!rent) return { amount: 0, days: 0 };
   const start = maxDate(from, t.startDate || null);
   let end = to;
-  if (t.endDate) end = minDate(to, t.endDate);
+  const stops = require("./properties").rentEnds(t);
+  if (stops) end = minDate(to, stops);
   else if (t.status === "ended") return { amount: 0, days: 0, unknownEnd: true };
   const days = spanDays(start, end);
   return { amount: Math.round((rent * days) / (yearDays || 365)), days };
@@ -229,7 +230,8 @@ function periodAmount(rent, perYear, k) {
 // or after the end date.
 function rentDueDates(t, from, to) {
   if (!money(t.rent)) return [];
-  const { rentOn } = require("./properties");
+  const { rentOn, rentEnds } = require("./properties");
+  const stops = rentEnds(t);
   const months = PERIOD_MONTHS[t.rentFrequency] || 1;
   const perYear = 12 / months;
   const anchor = t.startDate || `${from.slice(0, 4)}-01-01`;
@@ -239,7 +241,7 @@ function rentDueDates(t, from, to) {
   for (let guard = 0; guard < 400; guard++, k++) {
     const d = core.addMonthsExact(anchor, k * months);
     if (d > to) break;
-    if (t.endDate && d >= t.endDate) break;
+    if (stops && d >= stops) break;
     if (d < from) continue;
     out.push({ date: d, amount: periodAmount(rentOn(t, d), perYear, k) });
   }

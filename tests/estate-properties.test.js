@@ -191,6 +191,93 @@ test("statement opens with the balance brought forward; the letter lists old per
   assert.equal(a.periods.reduce((x, p) => x + p.outstanding, 0), a.amount);
 });
 
+test("holding over: rent runs past the end date, and survives the tenant leaving", async () => {
+  const reg = E.REGISTERS.tenancies;
+  const base = { property: "PR-1", tenant: "H", rent: 120000, rentFrequency: "monthly", startDate: "2025-01-01", endDate: "2026-01-01", rentTrackedFrom: "2025-01-01" };
+  const year = Array.from({ length: 12 }, (_, k) => ({ date: core.addMonthsExact("2025-01-01", k), amount: 10000 }));
+  const t = make("tenancies", { ...base, status: "current" });
+  const paid = year.map((r) => receipt(t, r.date, r.amount));
+  assert.equal(P.rentPosition(t, paid, "2026-04-10").arrears, 0);
+  assert.ok((await reg.derive(t, fakeCtx({ rentReceipts: paid }, "2026-04-10")))._warnings.some((w) => /no rent is charged after it/.test(w)));
+
+  // January to April have fallen due since the end date.
+  const held = core.update(reg, t, { status: "holding-over" }, "t", { ctx: fakeCtx({}, "2026-04-10") });
+  const pos = balances(P.rentPosition(held, paid, "2026-04-10"));
+  assert.equal(pos.arrears, 40000);
+  assert.equal(pos.arrearsSince, "2026-01-01");
+  assert.equal(pos.nextRentDue, "2026-05-01");
+
+  // Leaving on 10 April keeps that debt and stops there.
+  const gone = core.update(reg, held, { status: "ended" }, "t", { ctx: fakeCtx({}, "2026-04-10") });
+  assert.equal(gone.rentStops, "2026-04-10");
+  assert.match(gone.history.at(-1).detail, /Rent stopped on/);
+  assert.equal(balances(P.rentPosition(gone, paid, "2028-01-01")).arrears, 40000);
+  // The real leaving date can be put in, at the time or later.
+  assert.equal(core.update(reg, held, { status: "ended", rentStops: "2026-02-15" }, "t", { ctx: fakeCtx({}, "2026-04-10") }).rentStops, "2026-02-15");
+  assert.equal(P.rentPosition(core.update(reg, gone, { rentStops: "2026-02-15" }, "t"), paid, "2028-01-01").arrears, 20000);
+  // Marked ended by mistake: put back, rent runs again.
+  const back = core.update(reg, gone, { status: "holding-over" }, "t", { ctx: fakeCtx({}, "2026-06-10") });
+  assert.equal(back.rentStops, null);
+  assert.equal(P.rentPosition(back, paid, "2026-06-10").arrears, 60000);
+
+  // Direct Debit and the cash forecast follow the same rule.
+  const DD = require("../api/_lib/estate/directdebit").helpers;
+  const F = require("../api/_lib/estate/finance");
+  const dates = F.rentDueDates || F.helpers.rentDueDates;
+  assert.equal(DD.periodsInMonth(held, "2026-04").length, 1);
+  assert.equal(DD.periodsInMonth(gone, "2026-05").length, 0);
+  assert.equal(dates(held, "2026-04-01", "2026-06-30").length, 3);
+  assert.equal(dates(gone, "2026-04-01", "2026-06-30").length, 1);
+});
+
+test("ending a tenancy early or with no end date stops the rent; a normal end needs nothing", async () => {
+  const reg = E.REGISTERS.tenancies;
+  const ctx = fakeCtx({}, "2026-06-10");
+  const base = { property: "PR-1", tenant: "E", rent: 120000, startDate: "2025-01-01", rentTrackedFrom: "2025-01-01", status: "current" };
+  assert.equal(core.update(reg, make("tenancies", { ...base, endDate: "2030-01-01" }), { status: "ended" }, "t", { ctx }).rentStops, "2026-06-10");
+  assert.equal(core.update(reg, make("tenancies", base), { status: "ended" }, "t", { ctx }).rentStops, "2026-06-10");
+  assert.ok(!core.update(reg, make("tenancies", { ...base, endDate: "2026-05-31" }), { status: "ended" }, "t", { ctx }).rentStops);
+  assert.ok(!core.update(reg, make("tenancies", base), { status: "ended", endDate: "2026-05-01" }, "t", { ctx }).rentStops);
+  assert.throws(() => make("tenancies", { ...base, rentStops: "2024-01-01" }), /before the start date/);
+  // Entered as ended with a date still to come: flagged, not hidden.
+  const odd = make("tenancies", { ...base, status: "ended", endDate: "2030-01-01" });
+  const data = { tenancies: [odd], properties: [], rentReceipts: [] };
+  assert.ok((await reg.derive(odd, fakeCtx(data)))._warnings.some((w) => /still to come/.test(w)));
+  assert.equal((await P.rentRoll(fakeCtx(data))).former[0].check, true);
+});
+
+test("former tenants: listed apart from the roll, counted in arrears everywhere", async () => {
+  const prop = make("properties", { name: "Rose Cottage", kind: "dwelling" });
+  const mk = (tenant, x) => make("tenancies", { property: prop.id, tenant, rent: 120000, rentFrequency: "yearly", startDate: "2025-01-01", rentTrackedFrom: "2025-01-01", ...x });
+  const live = mk("Live", { status: "current", startDate: "2026-06-01" });
+  const owes = mk("Owes", { status: "ended", endDate: "2026-01-01" });
+  const refund = mk("Refund", { status: "ended", endDate: "2026-01-01" });
+  const clear = mk("Clear", { status: "ended", endDate: "2026-01-01" });
+  const ctx = fakeCtx({ properties: [prop], tenancies: [live, owes, refund, clear], rentReceipts: [receipt(live, "2026-06-01", 90000), receipt(owes, "2025-02-01", 20000), receipt(refund, "2025-02-01", 125000), receipt(clear, "2025-02-01", 120000)] });
+  const roll = await P.rentRoll(ctx);
+  assert.deepEqual(roll.rows.map((r) => r.tenant), ["Live"]);
+  assert.equal(roll.totals.rent, 120000);
+  assert.equal(roll.totals.arrears, 30000);
+  assert.deepEqual(roll.former.map((r) => [r.tenant, r.arrears, r.credit, r.check]), [["Owes", 100000, 0, false], ["Refund", 0, 5000, false]]);
+  assert.equal(roll.totals.allArrears, 130000);
+  assert.equal(roll.totals.allCredit, 5000);
+  const s = await P.summary(ctx);
+  assert.deepEqual([s.arrears, s.formerArrears, s.inArrears, s.rentRoll], [130000, 100000, 2, 120000]);
+  assert.ok((await P.obligations(ctx)).some((o) => /Former tenant owes £1,000\.00: Owes, Rose Cottage/.test(o.title)));
+  const dd = await require("../api/_lib/estate/directdebit").helpers.arrearsExceptions(ctx);
+  assert.equal(dd.rows.find((r) => r.tenant === "Owes").reason, "former-tenant");
+  assert.equal(dd.total, 130000);
+
+  // The CSV keeps every row the same width, with former tenants below the total.
+  const res = { headers: {}, setHeader() {}, status() { return this; }, end(t) { this.text = t; } };
+  await P.routes["GET rentrollcsv"]({ res, q: {}, ctx });
+  const lines = res.text.trim().split("\r\n").map((l) => l.split(","));
+  assert.ok(lines.every((l) => l.length === lines[0].length));
+  const col = lines[0].indexOf("arrears");
+  assert.equal(lines.at(-1)[1], "All arrears and credit");
+  assert.equal(lines.at(-1)[col], "1300.00");
+});
+
 test("tenancy warnings and flags", async () => {
   const reg = E.REGISTERS.tenancies;
   const derive = (t, data = {}) => reg.derive(t, fakeCtx(data));

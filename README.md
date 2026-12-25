@@ -199,6 +199,8 @@ Rules that matter:
 
 - Arrears are only worked out from a tenancy's "Receipts recorded from" date. Before that the register has no evidence either way and says nothing, so it never reports rent as unpaid just because older receipts were never entered.
 - From that date the rent account runs on without a yearly reset. Unpaid rent and credit carry into the next rent year; the rent roll, tenancy page, statement and tenant portal show them as a balance brought forward. Each period is charged at the rent in force on its date: when the rent changes, the old rent is kept under "Earlier rents" on the tenancy. If the rent was changed only to correct a mistake, delete that line.
+- Rent stops on the end date, except for a tenant marked holding over, who is charged until they go. Marking a holding over tenancy ended fills "Rent stopped on" with that day; change it to the day they left. The same happens when a tenancy ends early or has no end date.
+- Tenants who have left still owe what they owe. They are listed under "Former tenants" on the rent roll, apart from the rent roll totals, and count in the arrears on the overview, scorecard, calendar, risk register and Direct Debit exceptions. Payments from them are matched from Xero by name.
 - Records loaded from old documents carry "To confirm" until someone checks them.
 - Payroll stays in the payroll software. The people register holds no addresses, NI numbers, pay or health data.
 - Archive rather than delete, so the history stays complete. Only the owner can delete.

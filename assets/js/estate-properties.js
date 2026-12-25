@@ -36,7 +36,7 @@
         A.stat(s.dwellings.vacant, "vacant", true),
         A.stat(s.arrears ? A.money(s.arrears) : 0, "arrears", true)),
       h("p", { class: "small muted", text: s.properties + " properties, " + s.tenancies + " current tenancies. " +
-        s.reviewsDue + " rent review(s) in the next three months." + (s.inDispute ? " " + s.inDispute + " in dispute." : "") }),
+        s.reviewsDue + " rent review(s) in the next three months." + (s.inDispute ? " " + s.inDispute + " in dispute." : "") + (s.formerArrears ? " Arrears include " + A.money(s.formerArrears) + " owed by former tenants." : "") }),
       s.toConfirm ? h("p", { class: "small" }, h("a", { href: "#/reg/tenancies", text: s.toConfirm + " record(s) still to confirm" })) : null);
   };
 
@@ -335,7 +335,9 @@
           h("div", { class: "stats" }, A.stat(t.count, "current tenancies"), A.stat(A.money(t.net), "rent a year, net"),
             A.stat(A.money(t.vat), "VAT a year"), A.stat(A.money(t.gross), "gross a year"),
             A.stat(money(t.broughtForward), "brought forward"), A.stat(A.money(t.due), "due this rent year"), A.stat(A.money(t.received), "received"), A.stat(t.arrears ? A.money(t.arrears) : 0, "arrears", true),
-            t.credit ? A.stat(A.money(t.credit), "held in credit") : null),
+            t.credit ? A.stat(A.money(t.credit), "held in credit") : null,
+            t.formerArrears ? A.stat(A.money(t.formerArrears), "owed by former tenants", true) : null,
+            t.formerArrears ? A.stat(A.money(t.allArrears), "all arrears", true) : null),
           h("h2", { text: "By type" }),
           h("div", { class: "table-wrap" }, h("table", null,
             h("thead", null, h("tr", null, h("th", { text: "Type" }), h("th", { class: "num", text: "Tenancies" }), h("th", { class: "num", text: "Rent a year" }), h("th", { class: "num", text: "Arrears" }))),
@@ -357,7 +359,21 @@
                 h("td", { text: r.nextRentDue ? A.date(r.nextRentDue) : "-" }));
             })),
             h("tfoot", null, h("tr", null, h("td", { colspan: "3", text: "Total" }), num(A.money(t.rent)), num(A.money(t.vat)), num(money(t.broughtForward)), num(A.money(t.due)), num(A.money(t.received)), num(A.money(t.arrears)), h("td"))))) :
-            h("p", { class: "muted", text: "No current tenancies match." }));
+            h("p", { class: "muted", text: "No current tenancies match." }),
+          roll.former.length ? [h("h2", { text: "Former tenants" }),
+            h("p", { class: "muted", text: "Tenancies that have ended with rent still owed, or money held in credit. They are not part of the rent roll." }),
+            h("div", { class: "table-wrap" }, h("table", null,
+              h("thead", null, h("tr", null, ["Property", "Tenant", "Rent stopped", "Unpaid since", "Arrears", "Credit"].map(function (x, i) { return h("th", { class: i >= 4 ? "num" : null, text: x }); }))),
+              h("tbody", null, roll.former.map(function (r) {
+                return h("tr", { class: "click", onclick: function () { location.hash = "#/reg/tenancies/" + r.id; } },
+                  h("td", { text: r.propertyName }),
+                  h("td", { text: r.tenant }),
+                  h("td", null, r.rentStopped ? A.date(r.rentStopped) : "-", r.check ? [" ", h("span", { class: "pill requested", text: "Check date" })] : null),
+                  h("td", { text: r.arrearsSince ? A.date(r.arrearsSince) : "-" }),
+                  h("td", { class: "num" }, r.arrears ? h("span", { class: "pill declined owed", text: A.money(r.arrears) }) : "-"),
+                  num(r.credit ? A.money(r.credit) : "-"));
+              })),
+              h("tfoot", null, h("tr", null, h("td", { colspan: "4", text: "Total" }), num(A.money(t.formerArrears)), num(A.money(t.formerCredit))))))] : null);
       }).catch(function (e) { holder.textContent = e.message; });
     }
 
