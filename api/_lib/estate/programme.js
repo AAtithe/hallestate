@@ -262,8 +262,24 @@ async function summary(ctx) {
   return { agreements: list.length, overdue: work.filter((w) => w.status === "overdue").length, open: work.filter((w) => w.status === "open").length, assumed: list.filter((x) => x.g.datesAssumed).map((x) => ({ id: x.g.id, title: x.g.title, starts: x.g.starts })) };
 }
 
+// The weekly email: what can be done now, and which dates are still assumed.
+async function digest(ctx) {
+  const out = [];
+  for (const { g, work, items } of await all(ctx)) {
+    if (g.datesAssumed && g.starts) out.push(`${g.title}: the start on ${g.starts} is assumed. Confirm it, or move it on the Work programme page.`);
+    if (!items) continue;
+    const open = work.filter((w) => w.status === "open");
+    const nobody = work.filter((w) => w.status !== "done" && !w.who && w.windows[0].from <= S.addDays(ctx.today, 90)).length;
+    if (open.length) out.push(`${g.title}, work that can be done now:`, ...open.slice(0, 12).map((w) => `- ${w.title}, by ${w.due}${w.who ? ` [${w.who}]` : ""}`));
+    if (open.length > 12) out.push(`- and ${open.length - 12} more`);
+    if (nobody) out.push(`${nobody} piece${nobody === 1 ? "" : "s"} of work due to start by ${S.addDays(ctx.today, 90)} ha${nobody === 1 ? "s" : "ve"} nobody named.`);
+  }
+  return out;
+}
+
 module.exports = {
   area: "estate",
+  digest,
   registers: [workItems],
   routes: { "GET programme": programme, "POST programmestart": start, "POST programmedone": markDone, "POST grantshift": shift },
   obligations,

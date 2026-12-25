@@ -477,6 +477,11 @@ module.exports = {
   },
   obligations,
   summary: async (ctx) => totals(await rows(ctx)),
+  async digest(ctx) {
+    const t = totals(await rows(ctx));
+    if (!t.woods || (t.complete === t.woods && !t.toSylva)) return [];
+    return [`Woodland assessments: ${t.complete} of ${t.woods} finished, ${t.plotsDone} of ${t.plotsNeeded} plots done, ${t.overdue} overdue, ${t.toSylva} to enter on Sylva.`];
+  },
   related,
   fieldSurveys,
   replan,

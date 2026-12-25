@@ -322,7 +322,7 @@ async function digest(req, res) {
   }
   // Each module with a digest adds its lines, in this order. Tax stays out:
   // the digest goes to the office list, and inheritance tax is for owners.
-  const extras = ["health", "finance", "directdebit", "contractors", "maillog", "natcap", "field"]
+  const extras = ["health", "finance", "directdebit", "contractors", "maillog", "natcap", "field", "programme", "woodcondition"]
     .map((name) => E.MODULES.find((m) => m.name === name))
     .filter((m) => m && typeof m.digest === "function");
   const extra = async (c) => {
@@ -337,7 +337,7 @@ async function digest(req, res) {
     }
     return out;
   };
-  const result = await compliance.sendDigest(ctx, { calendar: (c) => calendar(c, { role: "owner" }, null, core.addMonthsExact(c.today, 2)), extra });
+  const result = await compliance.sendDigest(ctx, { calendar: async (c) => (await calendar(c, { role: "owner" }, null, core.addMonthsExact(c.today, 2))).filter((o) => o.module !== "tax"), extra });
   return res.status(200).json(result);
 }
 

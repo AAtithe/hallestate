@@ -104,3 +104,27 @@ test("assumed dates are flagged, done work is kept, and paid agreements are fixe
   await post("item", { grant: "GR-PLAN", kind: "received", date: today, amount: 5 }, owner, { reg: "grantPayments" });
   assert.match((await post("grantshift", { id: "GR-PLAN", starts: "2042-01-01" }, owner)).body.error, /already been received/);
 });
+
+test("the weekly email covers the programme, links to this site and leaves tax out", async (t) => {
+  const real = global.fetch;
+  Object.assign(process.env, { CRON_SECRET: "cron-secret-for-tests", RESEND_API_KEY: "re_test", ESTATE_DIGEST_TO: "a@example.com, b@example.com", ESTATE_FROM_EMAIL: "Estate <office@example.com>", ESTATE_ADMIN_URL: "https://office.example.com/" });
+  t.after(() => {
+    global.fetch = real;
+    for (const k of ["CRON_SECRET", "RESEND_API_KEY", "ESTATE_DIGEST_TO", "ESTATE_FROM_EMAIL", "ESTATE_ADMIN_URL"]) delete process.env[k];
+  });
+  const sent = [];
+  global.fetch = async (url, opts) => {
+    sent.push({ url, ...JSON.parse(opts.body) });
+    return { ok: true, json: async () => ({ id: "m1" }) };
+  };
+  await store.put(E.collection("optionsToTax"), create(E.REGISTERS.optionsToTax, { property: "PR-1", dateOpted: E.context().today }, { by: "test", id: "OTT-1" }));
+  const tax = await E.MODULES.find((m) => m.name === "tax").obligations(E.context());
+  assert.ok(tax.length, "there is a tax deadline to leave out");
+  const res = await H.call(require("../api/estate"), { query: { r: "digest" }, headers: { authorization: "Bearer cron-secret-for-tests" } });
+  assert.deepEqual([res.status, res.body.sent, sent.length], [200, true, 1]);
+  assert.deepEqual([sent[0].to, sent[0].from], [["a@example.com", "b@example.com"], "Estate <office@example.com>"]);
+  assert.match(sent[0].text, /Fell Wood scheme: the start on 2041-10-01 is assumed/);
+  assert.match(sent[0].text, /Woodland assessments: 0 of 2 finished/);
+  assert.match(sent[0].text, /https:\/\/office\.example\.com\/admin\/#\/calendar/);
+  assert.doesNotMatch(sent[0].text, /MTD|option to tax|Heritage undertaking/i);
+});
